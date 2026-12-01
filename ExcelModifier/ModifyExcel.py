@@ -299,6 +299,28 @@ def ensure_on_primaria_schema(conn) -> None:
         )
 
 
+def normalizar_fecha_liquidacion_historica_sql() -> int:
+    """Hace de la liquidación la fecha operativa también para el histórico ya cargado."""
+    conn = connect_db_sql()
+    try:
+        ensure_on_primaria_schema(conn)
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE on_primaria
+                    SET fecha_colocacion = fecha_emision_liquidacion
+                    WHERE fecha_emision_liquidacion IS NOT NULL
+                      AND fecha_colocacion IS DISTINCT FROM fecha_emision_liquidacion
+                    """
+                )
+                actualizadas = cur.rowcount
+        log(f"SQL on_primaria: fechas históricas normalizadas a liquidación: {actualizadas:,}")
+        return actualizadas
+    finally:
+        conn.close()
+
+
 def _to_db_date(x):
     if x is None:
         return None
@@ -1156,9 +1178,13 @@ def transformar_a_base(df: pd.DataFrame) -> pd.DataFrame:
     rows = []
 
     for _, r in df.iterrows():
-        fecha_colocacion = parse_fecha_a3(r["fechaInicio"])
         fecha_liq = parse_fecha_a3(r["fechaLiquidacion"])
         fecha_vto = parse_fecha_a3(r["fechaVencimiento"])
+
+        # Regla de negocio: la fecha principal de las emisiones es siempre la
+        # fecha de emisión y liquidación. fechaInicio queda disponible en el
+        # archivo A3 crudo como fecha de la rueda/subasta.
+        fecha_colocacion = fecha_liq
 
         titulo = normalizar_texto(r["titulo"])
         emisor = normalizar_texto(r["emisor"])
@@ -1472,6 +1498,9 @@ def main() -> int:
 
         log(f"Leyendo archivo A3: {A3_FILE}")
         df_a3 = pd.read_excel(A3_FILE)
+
+        if SQL_UPDATE_ENABLED and not DRY_RUN:
+            normalizar_fecha_liquidacion_historica_sql()
 
         if df_a3.empty:
             log("El archivo A3 está vacío. No hay nada para insertar.")
