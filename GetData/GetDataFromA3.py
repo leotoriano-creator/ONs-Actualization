@@ -68,15 +68,17 @@ def construir_endpoint(fecha_desde: str = FECHA_DESDE, fecha_hasta: str | None =
     """
     Construye el endpoint de A3/MAE con fechaHasta dinámica.
 
+    A3 interpreta fechaDesde como inclusiva y fechaHasta como exclusiva.
+
     Ejemplo final:
         .../Todos?oTitulo={%22estado%22:%22H%22,%22fechaDesde%22:%222026-05-12%22,%22fechaHasta%22:%222026-06-12%22}
 
     fecha_hasta:
-        - Si viene None, usa la fecha de hoy del sistema.
+        - Si viene None, usa mañana para incluir las colocaciones de hoy.
         - Formato esperado: YYYY-MM-DD.
     """
     if fecha_hasta is None:
-        fecha_hasta = date.today().strftime("%Y-%m-%d")
+        fecha_hasta = (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     payload = {
         "estado": "H",
@@ -94,21 +96,21 @@ def construir_endpoint(fecha_desde: str = FECHA_DESDE, fecha_hasta: str | None =
 
 
 def tramos_fechas(fecha_desde: str, fecha_hasta: str, max_dias: int = MAX_DIAS_POR_CONSULTA):
-    """Parte [desde, hasta] en ventanas contiguas de a lo sumo max_dias días."""
+    """Parte [desde, hasta) en ventanas contiguas, sin huecos entre consultas."""
     inicio = date.fromisoformat(fecha_desde)
-    fin = date.fromisoformat(fecha_hasta)
+    fin_exclusivo = date.fromisoformat(fecha_hasta)
     tramos = []
-    while inicio <= fin:
-        cierre = min(inicio + timedelta(days=max_dias), fin)
+    while inicio < fin_exclusivo:
+        cierre = min(inicio + timedelta(days=max_dias), fin_exclusivo)
         tramos.append((inicio.isoformat(), cierre.isoformat()))
-        inicio = cierre + timedelta(days=1)
+        inicio = cierre
     return tramos
 
 
 def descargar_periodo(fecha_desde: str = FECHA_DESDE, fecha_hasta: str | None = None) -> list[dict]:
-    """Baja todo el período por tramos y elimina repetidos (por id)."""
+    """Baja [fecha_desde, fecha_hasta) por tramos y elimina repetidos (por id)."""
     if fecha_hasta is None:
-        fecha_hasta = date.today().strftime("%Y-%m-%d")
+        fecha_hasta = (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
     vistos = set()
     data = []
     for desde, hasta in tramos_fechas(fecha_desde, fecha_hasta):
