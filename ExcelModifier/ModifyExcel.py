@@ -432,6 +432,55 @@ def _clave_natural(fecha_liq, sociedad, serie_clase, moneda) -> tuple:
     )
 
 
+def completar_tna_sql(df_base: pd.DataFrame) -> int:
+    """
+    Completa tna_inicial en filas que ya estaban en on_primaria sin TNA (licitaciones por precio
+    cargadas antes de leer el Aviso de Resultado). Nunca pisa una TNA existente.
+    """
+    if df_base is None or df_base.empty:
+        return 0
+    pendientes = []
+    for _, r in df_base.iterrows():
+        tna = _to_db_decimal(r.get("TNA inicial"))
+        if tna is None:
+            continue
+        fecha, sociedad, serie, moneda = _clave_natural(
+            r["Fecha de Emisión y Liquidación"], r["Sociedad"], r["Serie/Clase"], r["Moneda"]
+        )
+        pendientes.append((tna, fecha, sociedad, serie, moneda))
+    if not pendientes:
+        return 0
+    if DRY_RUN or not SQL_UPDATE_ENABLED:
+        log(f"SQL on_primaria: {len(pendientes)} filas existentes podrían completar TNA (sin escribir: DRY_RUN/SQL_UPDATE_ENABLED).")
+        return 0
+
+    conn = connect_db_sql()
+    actualizadas = 0
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                for tna, fecha, sociedad, serie, moneda in pendientes:
+                    cur.execute(
+                        """
+                        UPDATE on_primaria
+                        SET tna_inicial = %s, updated_at = NOW()
+                        WHERE fecha_emision_liquidacion = %s
+                          AND UPPER(BTRIM(sociedad)) = %s
+                          AND UPPER(BTRIM(COALESCE(serie_clase, ''))) = %s
+                          AND UPPER(BTRIM(moneda)) = %s
+                          AND tna_inicial IS NULL
+                        """,
+                        (tna, fecha, sociedad, serie, moneda),
+                    )
+                    if cur.rowcount:
+                        actualizadas += cur.rowcount
+                        log(f"  ~ TNA completada desde aviso de resultado: {fecha} | {sociedad} | {serie} | {tna}")
+        log(f"SQL on_primaria: TNA completada en filas existentes: {actualizadas}")
+        return actualizadas
+    finally:
+        conn.close()
+
+
 def ultima_liquidacion_sql():
     conn = connect_db_sql()
     try:
@@ -1169,6 +1218,7 @@ def transformar_a_base(df: pd.DataFrame) -> pd.DataFrame:
         "variableLicitar",
         "valor_Corte",
         "observaciones",
+        "tasa_aviso_resultado",
     ]
 
     for col in needed:
@@ -1215,6 +1265,12 @@ def transformar_a_base(df: pd.DataFrame) -> pd.DataFrame:
         precio_corte_pct = calcular_precio_corte_pct(valor_corte, variable)
         tna_inicial_pct = calcular_tna_inicial_pct(valor_corte, variable)
         margen_pct = calcular_margen_pct(valor_corte, variable)
+
+        # Licitación por precio: valor_Corte no trae la tasa; se usa la del Aviso de Resultado.
+        if tna_inicial_pct in ("", None) and tasa_fija_variable != "Variable":
+            tasa_aviso = pd.to_numeric(r.get("tasa_aviso_resultado"), errors="coerce")
+            if pd.notna(tasa_aviso):
+                tna_inicial_pct = float(tasa_aviso)
         plazo_meses = plazo_meses_desde_fechas(fecha_liq, fecha_vto)
 
         if tasa_fija_variable == "Variable":
@@ -1458,6 +1514,7 @@ def actualizar_solo_sql(df_a3: pd.DataFrame) -> int:
     )
     ya_cargadas = claves.isin(existentes)
     log(f"Filas A3 en ventana: {len(df_base)} | ya en SQL: {int(ya_cargadas.sum())} | nuevas: {int((~ya_cargadas).sum())}")
+    completar_tna_sql(df_base[ya_cargadas])
     df_base = df_base[~ya_cargadas].reset_index(drop=True)
 
     for _, r in df_base.iterrows():

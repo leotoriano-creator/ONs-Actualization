@@ -17,6 +17,8 @@ Requisitos:
 
 from __future__ import annotations
 
+import io
+import os
 import re
 import sys
 import json
@@ -47,6 +49,14 @@ TIMEOUT_SECONDS = 45
 
 # Si querés dejar afuera sólo FF pero incluir variantes ON/VCP, dejalo en True.
 INCLUIR_ON_VCP = True
+
+# Cuando se licita PRECIO, valor_Corte no trae la tasa de cupón. Se lee del "Aviso de Resultado"
+# que A3 adjunta en el detalle de cada licitación (el listado trae "archivos" vacío).
+DETALLE_URL = "https://api.marketdata.mae.com.ar/api/mercado/licitacion/{id}"
+LEER_AVISOS_RESULTADO = os.getenv("A3_LEER_AVISOS", "true").strip().lower() not in {"0", "false", "no"}
+# Sólo se buscan avisos de licitaciones liquidadas en los últimos N días (subirlo para un backfill).
+AVISOS_DIAS = int(os.getenv("A3_AVISOS_DIAS", "60"))
+AVISOS_CACHE_FILE = OUTPUT_DIR / "avisos_resultado.json"
 
 
 # ============================================================
@@ -251,6 +261,209 @@ def clasificar_variable_corte(valor_corte: str, variable_licitar: str):
     return v.title() if v else ""
 
 
+# ============================================================
+# AVISO DE RESULTADO (tasa de cupón cuando se licita precio)
+# ============================================================
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
+
+_PCT = r"(\d{1,3}(?:[.,]\d{1,4})?)\s*%"
+# "inter.{0,2}s": pypdf a veces devuelve la tilde de "interés" como caracter de reemplazo.
+# Según el colocador: "Tasa de Interés ...: 6,25%", "Tasa Aplicable ...: 4,90%" o "Tasa de Corte ...: 5%".
+# Después de los dos puntos puede venir texto: "Tasa de Interés: la Tasa de Interés será de 3,25%" (Patagonia).
+_ETIQUETA_TASA = re.compile(r"tasa\s+(?:de\s+inter.{0,2}s|aplicable|fija\s+aplicable|de\s+corte)([^:%.]{0,160}):\s*"
+                            r"(?:[^:%\d]{0,60}?)" + _PCT, re.I | re.S)
+# "la variable financiera de corte es la tasa de interés fija nominal anual, que se fijó en 6%" (John Deere).
+_TASA_FIJADA = re.compile(r"(?:se\s+fij.{1,2}\s+en|ser.{1,2}\s+de)\s*" + _PCT, re.I | re.S)
+_CLASE_EN_TEXTO = re.compile(r"\b(?:CLASE|SERIE)\s+([A-Z0-9]+)\b", re.I)
+_TASA_FIJA_ENCABEZADO = re.compile(r"tasa\s+de\s+inter.{0,2}s\s+fija(?:\s+nominal\s+anual)?\s+(?:de|del)\s*" + _PCT,
+                                   re.I | re.S)
+_VARIABLE = re.compile(r"MARGEN|TAMAR|BADLAR|SPREAD|DIFERENCIAL|VARIABLE|UVA|CER", re.I)
+
+
+def es_licitacion_por_precio(item: dict) -> bool:
+    return "PRECIO" in normalizar_texto(item.get("variableLicitar")).upper()
+
+
+def _pct_a_float(token: str):
+    try:
+        val = float(token.replace(",", "."))
+    except ValueError:
+        return None
+    return val if 0 < val <= 200 else None
+
+
+def clase_desde_titulo(titulo: str) -> str:
+    """'ON ... VACA MUERTA OIL SUR CLASE 1 ADICIONALES' -> '1'."""
+    # La última mención: "MUÑOZ CLASE V SERIE II" -> II, "CRESUD SERIE 36 CLASE LIII" -> LIII.
+    m = re.findall(r"\b(?:CLASE|SERIE)\s+([A-Z0-9]+)", normalizar_texto(titulo).upper())
+    return m[-1] if m else ""
+
+
+def tasa_desde_aviso(texto: str, titulo: str = ""):
+    """
+    Tasa de interés (en %) que informa un Aviso de Resultado de tasa fija.
+
+    Busca líneas tipo "Tasa de Interés de las Obligaciones Negociables Clase 1 Adicionales: 6,25%".
+    Si el aviso informa varias clases con tasas distintas, usa la de la clase del título; si no puede
+    decidir, devuelve None. Descarta tasas variables (margen sobre TAMAR/BADLAR, etc.).
+    """
+    if not texto:
+        return None
+    clase = clase_desde_titulo(titulo)
+    texto = re.sub(r"\b(CLASE|SERIE)\s*N\s?[º°O]\.?\s*(?=[A-Z0-9])", r"\1 ", texto, flags=re.I)  # "Clase Nº 8"
+    # Avisos con un bloque numerado por clase ("Obligaciones Negociables Clase XI 1. Monto ... 8. Tasa de Corte"):
+    # se lee sólo el bloque de la clase del título.
+    encabezados = list(re.finditer(r"(?:CLASE|SERIE)\s+([A-Z0-9]+)(?:\s+ADICIONALES)?\s*:?\s+(?:1|a)\s?[.)]\s", texto, re.I))
+    if clase and len({m.group(1).upper() for m in encabezados}) >= 2:
+        # La última aparición: la introducción también puede nombrar la clase antes de un "1." (Patagonia VI).
+        propios = [i for i, m in enumerate(encabezados) if m.group(1).upper() == clase]
+        if propios:
+            i = propios[-1]
+            texto = texto[encabezados[i].start():encabezados[i + 1].start() if i + 1 < len(encabezados) else len(texto)]
+    candidatos = []
+    for m in _ETIQUETA_TASA.finditer(texto):
+        etiqueta = " ".join(m.group(1).split())
+        if _VARIABLE.search(etiqueta):
+            continue
+        val = _pct_a_float(m.group(2))
+        if val is not None and val < 100:  # 100% es un precio de emisión, no una tasa
+            if not _CLASE_EN_TEXTO.search(etiqueta):
+                # Avisos de varias clases con un bloque por clase ("Clase XXVI: ... 9. Tasa Aplicable: 3,50%"):
+                # la clase es la última mencionada antes de la tasa.
+                previas = _CLASE_EN_TEXTO.findall(texto[max(0, m.start() - 1500):m.start()])
+                if previas:
+                    etiqueta = f"{etiqueta} CLASE {previas[-1]}"
+            candidatos.append((etiqueta.upper(), val))
+
+    if candidatos:
+        if clase:
+            de_la_clase = [v for e, v in candidatos if re.search(rf"\b(?:CLASE|SERIE)\s+{re.escape(clase)}\b", e)]
+            if len(set(de_la_clase)) == 1:
+                return de_la_clase[0]
+        distintos = {v for _, v in candidatos}
+        return distintos.pop() if len(distintos) == 1 else None
+
+    # Respaldo: el encabezado del aviso ("a tasa de interés fija nominal anual de 6,25%") o "se fijó en 6%".
+    for patron in (_TASA_FIJA_ENCABEZADO, _TASA_FIJADA):
+        distintos = {v for v in (_pct_a_float(t) for t in patron.findall(texto)) if v is not None}
+        if len(distintos) == 1:
+            return distintos.pop()
+    return None
+
+
+def elegir_aviso_resultado(archivos: list[dict]):
+    """De los adjuntos de la licitación, el Aviso de Resultado (antes que el resumen de A3)."""
+    # A3 los sube como "MPA3-RES-...-Aviso de Resultado" o "...-Aviso de Rdos"; el "RESUMEN" es el de A3.
+    def nombre(a):
+        return normalizar_texto(a.get("nombre")).upper()
+
+    def es_aviso(n):
+        return "-RES-" in n or "RESULTADO" in n or re.search(r"\bRDOS?\b", n) is not None
+
+    con_resultado = [a for a in archivos or [] if es_aviso(nombre(a))]
+    if not con_resultado:
+        return None
+    # El rectificatorio (CGC 41) sólo corrige un punto: primero el aviso completo.
+    con_resultado.sort(key=lambda a: ("-RES-" not in nombre(a), "AVISO" not in nombre(a), "RESUMEN" in nombre(a),
+                                      "RECTIFICATORIO" in nombre(a)))
+    return con_resultado[0]
+
+
+def descargar_pdf_sharepoint(session: requests.Session, url: str) -> bytes:
+    # El link anónimo de SharePoint primero deja la cookie FedAuth; recién después sirve el PDF.
+    session.get(url, headers=HEADERS, timeout=TIMEOUT_SECONDS)
+    sep = "&" if "?" in url else "?"
+    resp = session.get(f"{url}{sep}download=1", headers=HEADERS, timeout=TIMEOUT_SECONDS)
+    resp.raise_for_status()
+    if not resp.content.startswith(b"%PDF"):
+        raise ValueError("SharePoint no devolvió un PDF")
+    return resp.content
+
+
+def texto_pdf(contenido: bytes) -> str:
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(contenido))
+    return "\n".join((p.extract_text() or "") for p in reader.pages)
+
+
+def _leer_cache() -> dict:
+    try:
+        return json.loads(AVISOS_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _guardar_cache(cache: dict) -> None:
+    try:
+        AVISOS_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        log(f"No pude guardar la caché de avisos: {e}")
+
+
+def completar_tasas_desde_avisos(data: list[dict]) -> None:
+    """
+    Agrega 'tasa_aviso_resultado' (en %) y 'aviso_resultado_url' a las licitaciones por precio recientes.
+    Nunca corta el proceso: si un aviso no se puede leer, la fila queda sin tasa y se informa en el log.
+    """
+    if not LEER_AVISOS_RESULTADO:
+        log("A3_LEER_AVISOS=false: no se leen avisos de resultado.")
+        return
+
+    limite = date.today() - timedelta(days=AVISOS_DIAS)
+    cache = _leer_cache()
+    session = requests.Session()
+    leidas = encontradas = 0
+
+    for item in data:
+        if not es_licitacion_por_precio(item) or item.get("id") is None:
+            continue
+        liq = parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
+        if pd.isna(liq) or liq.date() < limite:
+            continue
+
+        clave = str(item["id"])
+        if clave in cache and cache[clave].get("tasa") is not None:
+            item["tasa_aviso_resultado"] = cache[clave]["tasa"]
+            item["aviso_resultado_url"] = cache[clave].get("url")
+            continue
+
+        titulo = normalizar_texto(item.get("titulo"))
+        try:
+            detalle = session.get(DETALLE_URL.format(id=item["id"]), headers=HEADERS, timeout=TIMEOUT_SECONDS)
+            detalle.raise_for_status()
+            det = detalle.json()
+            det = det[0] if isinstance(det, list) and det else det
+            aviso = elegir_aviso_resultado(det.get("archivos") if isinstance(det, dict) else [])
+            if not aviso:
+                log(f"  Aviso de resultado: todavía no está publicado | {titulo}")
+                continue
+            leidas += 1
+            tasa = tasa_desde_aviso(texto_pdf(descargar_pdf_sharepoint(session, aviso["url"])), titulo)
+        except Exception as e:
+            log(f"  Aviso de resultado: no se pudo leer ({e}) | {titulo}")
+            continue
+
+        cache[clave] = {"tasa": tasa, "url": aviso["url"], "archivo": aviso.get("nombre"), "titulo": titulo}
+        if tasa is None:
+            log(f"  Aviso de resultado: no encontré una tasa fija única | {titulo}")
+            continue
+        encontradas += 1
+        item["tasa_aviso_resultado"] = tasa
+        item["aviso_resultado_url"] = aviso["url"]
+        log(f"  Aviso de resultado: tasa {tasa}% | {titulo}")
+
+    _guardar_cache(cache)
+    log(f"Avisos de resultado leídos: {leidas} | con tasa: {encontradas}")
+
+
 def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
     df = pd.DataFrame(data_filtrada)
 
@@ -288,6 +501,8 @@ def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
         "fechaModificacion",
         "plazoEspecie",
         "existeArchivo",
+        "tasa_aviso_resultado",
+        "aviso_resultado_url",
     ]
 
     for col in columnas_base:
@@ -330,7 +545,7 @@ def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
         df[col] = df[col].apply(normalizar_texto)
 
     # Números.
-    for col in ["montoaLicitar", "monto_Adjudicado"]:
+    for col in ["montoaLicitar", "monto_Adjudicado", "tasa_aviso_resultado"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
     # Campos útiles derivados.
@@ -363,6 +578,9 @@ def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
         "ampliableHasta",
         "observaciones",
         "fechaModificacion",
+        "id",
+        "tasa_aviso_resultado",
+        "aviso_resultado_url",
     ]
 
     columnas_finales = [c for c in columnas_finales if c in df.columns]
@@ -446,6 +664,8 @@ def main() -> int:
         data_filtrada = [item for item in data if es_on_corporativa(item)]
 
         log(f"Registros filtrados como ON corporativas: {len(data_filtrada):,}")
+
+        completar_tasas_desde_avisos(data_filtrada)
 
         df = limpiar_dataframe(data_filtrada)
 
