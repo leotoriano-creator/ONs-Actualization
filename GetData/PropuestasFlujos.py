@@ -2,11 +2,14 @@
 """
 Propuestas de flujos de ON desde el Aviso de Suscripción de A3.
 
-Para cada ON corporativa en dólares (hard dollar o dólar linked) liquidada hace poco:
+Para cada ON corporativa liquidada hace poco (hard dollar, dólar linked o en pesos; las UVA no):
   1) pide el detalle de la licitación a MAE y baja el "Aviso de Suscripción";
   2) lee de ahí fecha de emisión, vencimiento, amortización, tasa, fechas de pago de intereses,
      base de cálculo, moneda y ley (si la tasa se licitó, la toma del Aviso de Resultado);
-  3) arma TyC + cronograma por VN 100, como los carga Estación de carga;
+  3) arma TyC + cronograma por VN 100, como los carga Estación de carga. Las en pesos casi siempre son
+     TAMAR + margen (el licitado, del resultado o de A3): van como "ON corporativa TAMAR", con fechas, VR y
+     capital (los intereses los proyecta el monitor). Las de tasa fija, BADLAR o caución se avisan igual,
+     marcadas, porque el monitor no tiene familia para ellas;
   4) lo manda al monitor como PROPUESTA. No se carga nada: un admin la revisa, completa el ticker
      y la aprueba (o la rechaza) desde Estación de carga. El monitor les avisa con un aviso en la esquina (Novedades, sólo admins).
 
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 import calendar
 import importlib.util
@@ -86,15 +90,25 @@ FECHA = re.compile(rf"(\d\s?\d?)\s*de\s*({_MES})\s*(?:de|del)?\s*(\d\s?\d\s?\d\s
 PCT = re.compile(r"(\d{1,3}(?:[.,]\d{1,6})?)\s*%")
 
 
+FECHA_NUMERICA = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{4})(?![\d/])")
+
+
 def fechas_en(texto: str) -> list[date]:
+    """Fechas en el orden en que aparecen: "9 de octubre de 2027" o, en los cuadros de pagos (GPAT), "09/10/2027"."""
     out = []
-    for d, m, y in FECHA.findall(texto):
-        mes = MESES.get(re.sub(r"\s", "", m))
+    for m in FECHA.finditer(texto):
+        d, mes, y = m.groups()
         try:
-            out.append(date(int(re.sub(r"\s", "", y)), mes, int(re.sub(r"\s", "", d))))
+            out.append((m.start(), date(int(re.sub(r"\s", "", y)), MESES.get(re.sub(r"\s", "", mes)),
+                                        int(re.sub(r"\s", "", d)))))
         except (TypeError, ValueError):
             continue
-    return out
+    for m in FECHA_NUMERICA.finditer(texto):
+        try:
+            out.append((m.start(), date(int(m.group(3)), int(m.group(2)), int(m.group(1)))))
+        except ValueError:
+            continue
+    return [f for _, f in sorted(out, key=lambda x: x[0])]
 
 
 def numero(token: str) -> float:
@@ -105,7 +119,8 @@ def etiqueta(texto: str, nombre: str) -> re.Match | None:
     """Busca un rótulo de los términos ("Fecha de Vencimiento:") tolerando espacios rotos."""
     # Admite "Fecha de Vencimiento de las Obligaciones Negociables Clase 10:" (avisos de resultado).
     # ... o "Fecha de Vencimiento de la Clase I:" (Gastaldi, un bloque por clase).
-    clase = r"(?:" + _flex("clase") + r"|serie)\s?[a-z0-9]+"
+    # "clase 1 8:" (Grupo ST): pypdf a veces parte el número de la clase.
+    clase = r"(?:" + _flex("clase") + r"|serie)\s?[a-z0-9]+(?:\s[0-9]{1,2})?"
     sufijo = (r"(?:\s*de\s?las\s?obligaciones\s?negociables(?:\s*" + clase + r")?"
               r"(?:\s*" + _flex("adicionales") + r")?|\s*de\s?la\s?" + clase + r")?")
     patron = r"\s*".join(_flex(p) for p in plano(nombre).split()) + sufijo + r"\s*:"
@@ -166,9 +181,12 @@ def base_calculo(cuerpo: str) -> str | None:
 
 def frecuencia_meses(texto: str) -> int | None:
     for palabra, meses in (("mensual", 1), ("bimestral", 2), ("trimestral", 3), ("cuatrimestral", 4),
-                           ("semestral", 6), ("anual", 12)):
+                           ("semestral", 6)):
         if re.search(_flex(palabra), texto):
             return meses
+    # "Anual" a secas está en toda tasa ("tasa nominal anual", "variable anual"): sólo cuenta si habla del pago.
+    if re.search(r"(?:pag\w*|forma|periodicidad)\W{1,3}(?:\w+\W{1,3}){0,3}anual", texto):
+        return 12
     return None
 
 
@@ -180,7 +198,8 @@ def sumar_meses(d: date, meses: int, dia: int | None = None) -> date:
 
 # Los rótulos largos primero: en las PyME "Amortización:" a secas suele ser la mecánica de pago (Endanik, DQD).
 NOMBRES_AMORTIZACION = ("Amortización y Fechas de Pago de Capital", "Amortización y Fecha de Pago de Capital",
-                        "Amortización del Capital", "Amortización")
+                        "Amortización del Capital", "Fechas de Pago de Capital", "Fecha de Pago de Capital",
+                        "Fechas de Amortización", "Amortización")
 
 
 def amortizacion(cuerpo: str, vencimiento: date | None,
@@ -235,6 +254,15 @@ def amortizacion(cuerpo: str, vencimiento: date | None,
         parte = round(VN / len(fechas), 8)
         cuotas = {f: parte for f in fechas}
         cuotas[fechas[-1]] = round(VN - parte * (len(fechas) - 1), 8)
+        return cuotas, "Amortizable", avisos
+    # Sólo una lista de fechas, sin porcentajes ("9. Fechas de Amortización: 29 de enero de 2027, ..." en Colgas):
+    # cuotas iguales, que es lo habitual, con aviso.
+    if len(fechas) >= 2 and not pcts and len(re.sub(r"[\s,.;y]", "", FECHA.sub("", c))) < 15:
+        parte = round(VN / len(fechas), 8)
+        cuotas = {f: parte for f in fechas}
+        cuotas[fechas[-1]] = round(VN - parte * (len(fechas) - 1), 8)
+        avisos.append(f"El aviso lista {len(fechas)} fechas de amortización sin porcentajes: se asumieron cuotas "
+                      "iguales, confirmalo con el prospecto.")
         return cuotas, "Amortizable", avisos
 
     avisos.append("No pude interpretar la amortización: cargá el capital a mano.")
@@ -344,8 +372,66 @@ def armar_flujos(inicio: date, fechas_interes: list[date], capital: dict[date, f
     return flujos
 
 
-_MESES_DESDE = re.compile(r"a\s?los\s?(\d{1,3})\s?(?:\([^)]{0,40}\)\s?)?meses")
+_MESES_DESDE = re.compile(r"(?:a\s?los|se\s?cumplan)\s?(\d{1,3})\s?(?:\([^)]{0,40}\)\s?)?meses")
 TASA_MAX_USD = 30.0   # una ON en dólares no paga más que esto: arriba es un precio o un error de lectura
+TASA_MAX_ARS = 200.0
+MARGEN_MAX = 20.0     # un margen sobre TAMAR de más de 20 puntos es un error de lectura
+
+# "Margen Aplicable: -1,50%", "Margen de Corte de la Clase XX: 3,99%", "Margen Diferencial de Corte: 7,00%",
+# "Margen aplicable del 4,00%". El margen puede ser negativo (PyMEs: "-0,50%").
+_MARGEN = re.compile(r"margen\s?(?:diferencial\s?)?(?:aplicable|de\s?corte)(?:\s?de\s?(?:la|las|los)\s?[^:%]{1,60})?"
+                     r"\s*:?\s*(?:del?\s*)?([-–−]|menos\s?|negativo\s?(?:de\s?|del\s?)?)?\s*"
+                     r"\(?(\d{1,2}(?:[.,]\d{1,4})?)\)?\s*%")
+
+
+def margen_desde(texto: str) -> float | None:
+    """Margen sobre la tasa de referencia en puntos porcentuales (-1.5 = -1,50%), o None si no está informado."""
+    for m in _MARGEN.finditer(re.sub(r"\s+", " ", texto or "")):
+        valor = numero(m.group(2))
+        if valor <= MARGEN_MAX:
+            return -valor if m.group(1) else valor
+    return None
+
+
+def referencia_pesos(*textos: str) -> str | None:
+    """TAMAR, BADLAR o CAUCION según la tasa de referencia que nombre el aviso (el primero que la nombre)."""
+    for t in textos:
+        c = re.sub(r"\s+", " ", t or "")
+        # Algunos la describen sin nombrarla: "promedio de la tasa mayorista argentina para depósitos" (Bizland).
+        if re.search(r"tamar|tasa\s?mayorista", c):
+            return "TAMAR"
+        if "badlar" in c:
+            return "BADLAR"
+        if re.search(r"caucion", c):
+            return "CAUCION"
+    return None
+
+
+# Cuadro de pago de servicios (GPAT, SION): filas "fecha de capital | % amortización | fecha de intereses"; las
+# filas sólo de intereses traen una fecha. "09/01/2027 09/04/2027 09/07/2027 09/10/2027 100% 09/10/2027".
+_ENCABEZADO_CUADRO = re.compile(r"fechas?\s*de\s*pago\s*de\s*servicios\s*de\s*intereses")
+_TOKEN_CUADRO = re.compile(r"\s*(?:(\d{1,2})[/-](\d{1,2})[/-](\d{4})|(\d{1,3}(?:[.,]\d{1,4})?)\s?%)")
+
+
+def cuadro_servicios(texto: str) -> tuple[list[date], dict[date, float]] | None:
+    """(fechas de pago de intereses, capital por fecha en VN 100) del cuadro, o None si no hay cuadro."""
+    m = _ENCABEZADO_CUADRO.search(texto or "")
+    if not m:
+        return None
+    pos, tokens = m.end(), []
+    while (t := _TOKEN_CUADRO.match(texto, pos)) is not None:
+        try:
+            tokens.append(date(int(t.group(3)), int(t.group(2)), int(t.group(1))) if t.group(1)
+                          else numero(t.group(4)))
+        except ValueError:
+            return None
+        pos = t.end()
+    fechas = sorted({x for x in tokens if isinstance(x, date)})
+    capital: dict[date, float] = {}
+    for previo, x in zip(tokens, tokens[1:]):
+        if isinstance(previo, date) and isinstance(x, float):
+            capital[previo] = capital.get(previo, 0.0) + x
+    return (fechas, capital) if len(fechas) >= 2 else None
 
 
 def _fecha_seccion(texto: str, *nombres: str) -> date | None:
@@ -360,22 +446,35 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
     """
     # En avisos de varias clases cada una tiene su bloque: se lee sólo el de la clase del título.
     texto = plano(texto_crudo)  # los términos comunes (base, ley) quedan fuera de los bloques por clase
+    completo = texto
     res = bloque_clase(plano(texto_resultado), titulo)
+    if texto_resultado and texto == plano(texto_resultado):
+        # Suscripción escaneada o sin publicar: todo sale del resultado, y de él sólo vale el bloque de la clase
+        # (Mirgor VII viene después de la VI adicionales, con otras fechas de pago).
+        texto = res
     avisos: list[str] = []
 
     fecha_emision = (_fecha_seccion(texto, "Fecha de Emisión y Liquidación", "Fecha de Emisión")
                      or _fecha_seccion(res, "Fecha de Emisión y Liquidación", "Fecha de Emisión")
                      # Muchos avisos la dan relativa ("a los 3 días hábiles"): la de MAE es la real.
                      or liquidacion)
-    cuerpo_vto = seccion(texto, "Fecha de Vencimiento", largo=400)
+    # Lo propio de cada clase (vencimiento, tasa, pagos, amortización) se lee en el bloque de la clase del título
+    # cuando la suscripción trae uno por clase (Arcor 7 en dólares / 8 en pesos, cada una con su plazo).
+    cls = bloque_clase(texto, titulo)
+    cuerpo_vto = seccion(cls, "Fecha de Vencimiento", largo=400)
     # El resultado trae la fecha definitiva; la suscripción a veces sólo "a los 36 meses".
     vencimiento = _fecha_seccion(res, "Fecha de Vencimiento") or (fechas_en(cuerpo_vto) or [None])[0]
     if vencimiento is None:
-        m = re.search(r"con\s?vencimiento\s?(?:el|en)\s?" + FECHA.pattern, texto)
+        m = re.search(r"con\s?vencimiento\s?(?:el|en)\s?" + FECHA.pattern, cls)
         vencimiento = fechas_en(m.group(0))[0] if m else None
     if vencimiento is None and fecha_emision:
         # "será a los 48 meses contados desde la Fecha de Emisión y Liquidación"
-        m = _MESES_DESDE.search(cuerpo_vto) or _MESES_DESDE.search(re.sub(r"\s+", " ", texto[:3000]))
+        # El rótulo puede no tener dos puntos: "7. Fecha de Vencimiento de la Clase 7 el día en que se cumplan 36
+        # meses contados desde la Fecha de Emisión" (Arcor), en cualquier parte del bloque.
+        cerca = [cls[v.end():v.end() + 250] for v in re.finditer(r"fecha\s?de\s?vencimiento", cls)]
+        m = (_MESES_DESDE.search(cuerpo_vto)
+             or next((x for x in (_MESES_DESDE.search(re.sub(r"\s+", " ", c)) for c in cerca) if x), None)
+             or _MESES_DESDE.search(re.sub(r"\s+", " ", cls[:3000])))
         if m:
             vencimiento = sumar_meses(fecha_emision, int(m.group(1)))
             avisos.append(f"El vencimiento se calculó como {m.group(1)} meses desde la emisión: confirmalo con el aviso de resultado.")
@@ -384,7 +483,7 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
     if vencimiento is None:
         avisos.append("No encontré la fecha de vencimiento.")
 
-    cuerpo_tasa = seccion(texto, "Tasa de Interés", "Tasa de Interés Fija", "Tasa Aplicable", "Intereses", largo=700)
+    cuerpo_tasa = seccion(cls, "Tasa de Interés", "Tasa de Interés Fija", "Tasa Aplicable", "Intereses", largo=700)
     tasa, tipo_tasa = tasa_fija(cuerpo_tasa)
     if tipo_tasa == "DESCONOCIDA":
         m = re.search(r"tasa\s?de\s?interes\s?fija\s?nominal\s?anual\s?(?:de|del)\s*" + PCT.pattern, texto)
@@ -394,17 +493,33 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
         tasa, tipo_tasa = None, "DESCONOCIDA"
 
     nombres_pagos = ("Fechas de Pago de Intereses", "Fecha de Pago de Intereses", "Fechas de Pago de Interés",
-                     "Pago de Intereses")
-    cuerpo_pagos = seccion(texto, *nombres_pagos, largo=2000)
+                     "Pago de Intereses", "Fechas de Pago de Servicios")
+    cuerpo_pagos = seccion(cls, *nombres_pagos, largo=2000)
     fechas_interes = sorted(set(fechas_en(cuerpo_pagos)))
     if res:
         del_resultado = sorted(set(fechas_en(seccion(res, *nombres_pagos, largo=2000))))
         if len(del_resultado) > max(1, len(fechas_interes)) or (len(del_resultado) >= 2 and len(fechas_interes) <= 1):
             fechas_interes = del_resultado
             cuerpo_pagos = cuerpo_pagos or seccion(res, *nombres_pagos, largo=2000)
+    # "Los intereses serán pagaderos en un único pago, por período vencido, en la Fecha de Vencimiento" (DQD).
+    pagos_txt = re.sub(r"\s+", " ", cuerpo_pagos + " " + seccion(res, *nombres_pagos, largo=600))
+    pago_unico = bool(len(fechas_interes) <= 1 and vencimiento and "vencimiento" in pagos_txt
+                      and re.search(r"unico\s?pago|un\s?solo\s?pago", pagos_txt))
+    if pago_unico:
+        fechas_interes = [vencimiento]
+    cuadro = cuadro_servicios(res) or cuadro_servicios(cls)
+    if cuadro and len(cuadro[0]) > len(fechas_interes):
+        fechas_interes = cuadro[0]
+    if not cuadro and len(fechas_interes) <= 1 and re.search(r"cuadro\s?de\s?pagos?\s?de\s?servicios", res + " " + cls):
+        avisos.append("Las fechas de pago están en un cuadro que en el PDF es una imagen (Sola y Brusa): cargá "
+                      "las fechas de intereses y amortización a mano.")
     # La periodicidad puede estar en la sección de pagos, en la de tasa ("en forma semestral") o en el encabezado.
+    # Sin dos puntos en el rótulo: "10. Fechas de Pago de Intereses de la Clase 8 Los intereses serán pagados
+    # trimestralmente" (Arcor).
+    cerca_pagos = " ".join(cls[v.end():v.end() + 300] for v in re.finditer(r"fechas?\s?de\s?pago\s?de\s?intereses", cls))
     frec_texto = (frecuencia_meses(cuerpo_pagos) or frecuencia_meses(cuerpo_tasa)
-                  or frecuencia_meses(re.sub(r"\s+", " ", texto[:3000])))
+                  or frecuencia_meses(re.sub(r"\s+", " ", cerca_pagos))
+                  or frecuencia_meses(re.sub(r"\s+", " ", cls[:3000])))
     frec = frec_texto or 0
     if len(fechas_interes) >= 2 and not frecuencia_meses(cuerpo_pagos):
         gaps = [(b.year - a.year) * 12 + b.month - a.month for a, b in zip(fechas_interes, fechas_interes[1:])]
@@ -413,11 +528,11 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
 
     # Sólo por el título: un aviso de varias clases puede hablar de las adicionales de otra (BST XXX / XXXI).
     reapertura = "ADICIONAL" in (titulo or "").upper()
-    originales = emision_originales(texto) if reapertura else None
+    originales = emision_originales(completo) if reapertura else None  # suele estar en la introducción
     inicio = originales or fecha_emision
 
     # Si no vienen listadas, se generan hacia atrás desde el vencimiento con la periodicidad del aviso.
-    if len(fechas_interes) <= 1 and vencimiento and inicio and frec_texto:
+    if len(fechas_interes) <= 1 and vencimiento and inicio and frec_texto and not pago_unico:
         f, generadas = vencimiento, []
         while f > inicio:
             generadas.append(f)
@@ -437,17 +552,18 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
     if base is None:
         # Sin rótulo propio: "cantidad real de días transcurridos/365" suele estar en la sección de intereses.
         m = re.search(r"(?:transcurridos|corridos|actual|real)\s?/\s?(365|360)|30\s?/\s?360|"
+                      r"(?:considerando|tomando)\s*para\s*su\s*calculo\s*(?:un\s*ano\s*de\s*)?(365|360)\s*dias|"
                       r"360\s?dias\s?con\s?(?:12|doce)\s?(?:\(\w+\)\s?)?meses\s?de\s?30", texto)
         if m:
             g = re.sub(r"\s", "", m.group(0))
-            base = "30/360" if ("30/360" in g or "mesesde30" in g) else f"ACT/{m.group(1)}"
+            base = "30/360" if ("30/360" in g or "mesesde30" in g) else f"ACT/{m.group(1) or m.group(2)}"
     if base is None:
         base = "ACT/365"
         avisos.append("No encontré la base de cálculo: se usó Actual/365.")
 
     # El resultado lista las fechas reales de amortización; si no se puede leer, la suscripción.
     capital, tipo_amort, av_amort = {}, "Amortizable", ["No pude interpretar la amortización: cargá el capital a mano."]
-    for fuente in (res, texto):
+    for fuente in (res, cls):
         cuerpo = seccion(fuente, *NOMBRES_AMORTIZACION, largo=3000) if fuente else ""
         if not cuerpo.strip():
             continue
@@ -456,8 +572,13 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
             capital, tipo_amort, av_amort = cap, tipo, av
             break
     else:
-        if not seccion(res, *NOMBRES_AMORTIZACION) and not seccion(texto, *NOMBRES_AMORTIZACION):
+        if not seccion(res, *NOMBRES_AMORTIZACION) and not seccion(cls, *NOMBRES_AMORTIZACION):
             capital, tipo_amort, av_amort = amortizacion("", vencimiento, fecha_emision)
+    if capital and vencimiento and list(capital) == [vencimiento]:
+        tipo_amort = "Bullet"  # "el 100% ... en un pago en la fecha de vencimiento" (Grupo ST 18)
+    if cuadro and not capital and abs(sum(cuadro[1].values()) - VN) < 0.02:
+        capital, tipo_amort = cuadro[1], ("Bullet" if len(cuadro[1]) == 1 else "Amortizable")
+        av_amort = []
     avisos += av_amort
 
     # Los avisos de resultado de algunos colocadores informan ticker e ISIN.
@@ -468,8 +589,12 @@ def interpretar_aviso(texto_crudo: str, titulo: str = "", texto_resultado: str =
     m_isin = re.search(r"(?:^|\s)\d{1,2}\s?[.)]\s*(?:codigo\s?)?isin\s?:\s?(ar[0-9a-z]{10})\b", res)
 
     moneda, ajuste, moneda_pago = moneda_y_ajuste(texto, titulo)
+    # ON en pesos: tasa de referencia y margen (el del resultado es el licitado; el de la suscripción, si venía fijo).
+    sus_clase = bloque_clase(texto, titulo)
 
     return {
+        "referencia": referencia_pesos(res, sus_clase),
+        "margenResultado": margen_desde(res), "margenSuscripcion": margen_desde(sus_clase),
         "fechaEmision": fecha_emision, "vencimiento": vencimiento, "tasa": tasa, "tipoTasa": tipo_tasa,
         "fechasInteres": fechas_interes, "frecuenciaMeses": frec, "base": base, "capital": capital,
         "amortizacion": tipo_amort, "moneda": moneda, "tipoAjuste": ajuste, "monedaPago": moneda_pago,
@@ -489,6 +614,10 @@ def armar_propuesta(item: dict, terminos: dict, tasa_resultado: float | None) ->
     """Arma el EstacionCargaRequest (sin ticker) y la propuesta para el monitor. None si no es una ON de esta familia."""
     av = list(terminos["advertencias"])
     titulo = a3.normalizar_texto(item.get("titulo"))
+    if es_pesos_a3(item.get("moneda")):
+        return armar_propuesta_pesos(item, terminos, tasa_resultado)
+    if tasa_resultado is not None and tasa_resultado > TASA_MAX_USD:
+        tasa_resultado = None
 
     # La moneda de A3 es la oficial ("USD" / "USD LINK"); si el aviso dice otra cosa, se avisa y manda A3.
     a3_moneda = MONEDA_A3.get(a3.normalizar_texto(item.get("moneda")).upper())
@@ -525,35 +654,11 @@ def armar_propuesta(item: dict, terminos: dict, tasa_resultado: float | None) ->
     elif tasa is None:
         av.append("No encontré la tasa de interés: los intereses del cronograma quedan en cero.")
 
-    inicio = terminos["inicioDevengamiento"]
-    flujos = []
-    if inicio and (terminos["fechasInteres"] or terminos["capital"]):
-        flujos = armar_flujos(inicio, terminos["fechasInteres"], terminos["capital"], tasa,
-                              terminos["base"], terminos["frecuenciaMeses"])
-    if flujos and inicio:
-        primer = (date.fromisoformat(flujos[0]["fecha"]) - inicio).days
-        if primer > terminos["frecuenciaMeses"] * 30.5 * 1.5:
-            av.append(f"El primer cupón es largo ({primer} días desde {inicio:%d/%m/%Y}): revisalo contra el aviso.")
-    if flujos and abs(sum(f["capital"] for f in flujos) - VN) > 0.02:
-        av.append("El capital del cronograma no suma 100: revisá la amortización.")
-
-    if terminos["reapertura"]:
-        if terminos["emisionOriginales"]:
-            av.append(f"Reapertura: los intereses corren desde la emisión de las originales "
-                      f"({terminos['emisionOriginales']:%d/%m/%Y}). Si la ON original ya está cargada, "
-                      "alcanza con actualizar su VNO en vez de dar un alta nueva.")
-        else:
-            av.append("Reapertura sin fecha de emisión de las originales: el primer cupón se calculó desde "
-                      "la liquidación de las adicionales. Si la ON original ya está cargada, actualizá su VNO.")
+    flujos = cronograma(terminos, tasa, av)
     if terminos["tipoAjuste"] == "DLK":
         av.append("El aviso dice que se paga en pesos al tipo de cambio aplicable: se propone como Dólar Linked.")
-
-    precio = pd.to_numeric(item.get("valor_corte_num"), errors="coerce")
-    es_precio = "PRECIO" in a3.normalizar_texto(item.get("variableLicitar")).upper()
-    precio_emision = (float(precio) * 100 if float(precio) <= 2 else float(precio)) if es_precio and pd.notna(precio) else 100.0
-    liq = a3.parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
-    liq = None if pd.isna(liq) else liq.date()
-    monto = pd.to_numeric(item.get("monto_Adjudicado"), errors="coerce")
+    inicio = terminos["inicioDevengamiento"]
+    liq, monto, precio_emision = datos_licitacion(item)
     vencimiento = terminos["vencimiento"]
 
     request = {
@@ -585,16 +690,61 @@ def armar_propuesta(item: dict, terminos: dict, tasa_resultado: float | None) ->
         },
         "flujos": flujos,
     }
-    if vencimiento and flujos and flujos[-1]["fecha"] != vencimiento.isoformat():
-        av.append("El último flujo no coincide con la fecha de vencimiento.")
     if terminos.get("ticker"):
         av.append(f"Ticker {terminos['ticker']} tomado del Aviso de Resultado: confirmalo. Completá el sector y la calificación.")
     else:
         av.append("Falta el ticker (A3 no lo informa): completalo al aprobar. El sector y la calificación también.")
+    return propuesta_final(item, terminos, request, av)
 
+
+def es_pesos_a3(moneda) -> bool:
+    m = a3.normalizar_texto(moneda).upper()
+    return m in {"$", "ARS", "PESOS"} or "PESO" in m or m.startswith("ARS")
+
+
+def cronograma(terminos: dict, tasa: float | None, av: list[str]) -> list[dict]:
+    """Cronograma por VN 100 desde el inicio de devengamiento, con los controles comunes a todas las familias."""
+    inicio = terminos["inicioDevengamiento"]
+    flujos = []
+    if inicio and (terminos["fechasInteres"] or terminos["capital"]):
+        flujos = armar_flujos(inicio, terminos["fechasInteres"], terminos["capital"], tasa,
+                              terminos["base"], terminos["frecuenciaMeses"])
+    if flujos and inicio and terminos["fechasInteres"] != [terminos["vencimiento"]]:  # pago único: es todo el plazo
+        primer = (date.fromisoformat(flujos[0]["fecha"]) - inicio).days
+        if primer > terminos["frecuenciaMeses"] * 30.5 * 1.5:
+            av.append(f"El primer cupón es largo ({primer} días desde {inicio:%d/%m/%Y}): revisalo contra el aviso.")
+    if flujos and abs(sum(f["capital"] for f in flujos) - VN) > 0.02:
+        av.append("El capital del cronograma no suma 100: revisá la amortización.")
+    vencimiento = terminos["vencimiento"]
+    if vencimiento and flujos and flujos[-1]["fecha"] != vencimiento.isoformat():
+        av.append("El último flujo no coincide con la fecha de vencimiento.")
+    if terminos["reapertura"]:
+        if terminos["emisionOriginales"]:
+            av.append(f"Reapertura: los intereses corren desde la emisión de las originales "
+                      f"({terminos['emisionOriginales']:%d/%m/%Y}). Si la ON original ya está cargada, "
+                      "alcanza con actualizar su VNO en vez de dar un alta nueva.")
+        else:
+            av.append("Reapertura sin fecha de emisión de las originales: el primer cupón se calculó desde "
+                      "la liquidación de las adicionales. Si la ON original ya está cargada, actualizá su VNO.")
+    return flujos
+
+
+def datos_licitacion(item: dict) -> tuple[date | None, float, float]:
+    """(fecha de liquidación, monto adjudicado, precio de emisión) que informa A3."""
+    precio = pd.to_numeric(item.get("valor_corte_num"), errors="coerce")
+    es_precio = "PRECIO" in a3.normalizar_texto(item.get("variableLicitar")).upper()
+    precio_emision = (float(precio) * 100 if float(precio) <= 2 else float(precio)) if es_precio and pd.notna(precio) else 100.0
+    liq = a3.parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
+    liq = None if pd.isna(liq) else liq.date()
+    monto = pd.to_numeric(item.get("monto_Adjudicado"), errors="coerce")
+    return liq, monto, precio_emision
+
+
+def propuesta_final(item: dict, terminos: dict, request: dict, av: list[str]) -> dict:
+    liq = datos_licitacion(item)[0]
     return {
         "a3Id": int(item["id"]),
-        "titulo": titulo,
+        "titulo": a3.normalizar_texto(item.get("titulo")),
         "emisor": a3.normalizar_texto(item.get("emisor")),
         "fechaLiquidacion": liq.isoformat() if liq else None,
         "avisoUrl": None,
@@ -603,6 +753,107 @@ def armar_propuesta(item: dict, terminos: dict, tasa_resultado: float | None) ->
         "advertencias": av,
         "request": request,
     }
+
+
+# Pago de interés y amortización con los códigos de los campos TAMAR de Estación de carga.
+PAGO_TAMAR = {1: "MENSUAL", 3: "TRIMESTRAL", 6: "SEMESTRAL"}
+
+
+def margen_a3(item: dict) -> float | None:
+    """'MARGEN DE CORTE: -1.5%' -> -1.5 (sólo si se licitó margen)."""
+    if "MARGEN" not in a3.normalizar_texto(item.get("variableLicitar")).upper():
+        return None
+    return margen_desde(plano(a3.normalizar_texto(item.get("valor_Corte"))))
+
+
+def armar_propuesta_pesos(item: dict, terminos: dict, tasa_resultado: float | None) -> dict:
+    """
+    ON en pesos. Casi todas son TAMAR + margen: se proponen como "ON corporativa TAMAR" (Estación de carga guarda
+    fechas, VR y capital; los intereses los proyecta el monitor con la TAMAR y el margen). Las de tasa fija, BADLAR
+    o caución no tienen familia en el monitor: se avisan igual para que un admin las cargue o las descarte.
+    """
+    av = list(terminos["advertencias"])
+    titulo = a3.normalizar_texto(item.get("titulo"))
+    emisor = a3.normalizar_texto(item.get("emisor"))
+    liq, monto, precio_emision = datos_licitacion(item)
+    vencimiento = terminos["vencimiento"]
+    inicio = terminos["inicioDevengamiento"]
+    licitada = a3.normalizar_texto(item.get("variableLicitar")).upper()
+
+    # El margen licitado: el del resultado (separado por clase), si no el corte de A3, si no el de la suscripción
+    # (cuando venía fijado de antemano).
+    m_res, m_a3, m_sus = terminos.get("margenResultado"), margen_a3(item), terminos.get("margenSuscripcion")
+    margen = next((m for m in (m_res, m_a3, m_sus) if m is not None), None)
+    if m_res is not None and m_a3 is not None and abs(m_res - m_a3) > 0.005:
+        av.append(f"El resultado dice margen {m_res}% y A3 {m_a3}%: se usó el del resultado.")
+
+    referencia = terminos.get("referencia")
+    fija = None
+    if referencia is None and margen is None:
+        # Sin referencia ni margen: tasa fija si se licitó tasa o el aviso la trae.
+        if tasa_resultado is not None and 0 < tasa_resultado <= TASA_MAX_ARS:
+            fija = tasa_resultado
+        elif "TASA" in licitada:
+            m_corte = re.search(r"(\d{1,3}(?:[.,]\d{1,4})?)\s*%", a3.normalizar_texto(item.get("valor_Corte")))
+            if m_corte and 0 < numero(m_corte.group(1).replace(".", ",")) <= TASA_MAX_ARS:
+                fija = numero(m_corte.group(1).replace(".", ","))
+        elif terminos["tipoTasa"] == "FIJA" and terminos["tasa"] is not None:
+            fija = terminos["tasa"]
+
+    flujos = cronograma(terminos, fija, av)
+    familia = "ON_TAMAR"
+    if fija is not None:
+        familia = "ON_ARS_TASA_FIJA"
+        av.insert(0, f"ON en pesos a tasa fija ({fija}%): el monitor todavía no tiene una familia para cargarla. "
+                     "Revisala con el aviso y cargala a mano o rechazala.")
+    elif referencia in {"BADLAR", "CAUCION"}:
+        familia = "ON_ARS_" + referencia
+        av.insert(0, f"ON en pesos a tasa {referencia.lower()} + margen: el monitor sólo tiene la familia TAMAR. "
+                     "Revisala con el aviso y cargala a mano o rechazala.")
+    elif referencia is None:
+        av.append("El aviso no nombra la tasa de referencia (suele decir sólo \"Tasa de Referencia\"): se propone "
+                  "como TAMAR, confirmalo con el prospecto.")
+    if familia == "ON_TAMAR" and margen is None:
+        av.append("No encontré el margen (ni en el resultado ni en A3): completalo al aprobar.")
+
+    pago = ("AL_VENCIMIENTO" if vencimiento and terminos["fechasInteres"] == [vencimiento]
+            else PAGO_TAMAR.get(terminos["frecuenciaMeses"]))
+    if pago is None:
+        av.append(f"La periodicidad de los intereses no es mensual, trimestral ni semestral (las fechas del aviso "
+                  f"van cada {terminos['frecuenciaMeses']} meses en promedio): elegí la de la ficha a mano; el "
+                  "cronograma ya tiene las fechas del aviso.")
+        pago = "TRIMESTRAL"
+    nombre = f"{emisor} {vencimiento.year if vencimiento else ''} Tamar " + (f"{margen:+.2f}%" if margen is not None else "")
+    request = {
+        "tipoInstrumento": familia,
+        "maestro": {
+            "ticker": terminos.get("ticker"),
+            "instrumento": re.sub(r"\s+", " ", nombre).strip(),
+            "vnoActual": None if pd.isna(monto) else float(monto),
+            "fechaVencimiento": vencimiento.isoformat() if vencimiento else None,
+            "precioEmision": round(precio_emision, 6),
+            "fechaLiquidacionEmision": liq.isoformat() if liq else None,
+        },
+        "tyc": {
+            "isin": terminos.get("isin"),
+            "emisor": emisor,
+            "fechaEmision": (inicio or liq).isoformat() if (inicio or liq) else None,
+            "monedaEmision": "ARS",
+            "baseCalculo": terminos["base"],
+            "amortizacion": "BULLET" if terminos["amortizacion"] == "Bullet" else "AMORTIZABLE",
+            "pagoInteres": pago,
+            "ley": "Argentina",
+            "spreadTamar": round(margen / 100, 8) if margen is not None else None,
+            "fechaInicioTamar": None,
+            "cuponFijoPct": round(fija / 100, 8) if fija is not None else None,
+        },
+        "flujos": flujos,
+    }
+    if terminos.get("ticker"):
+        av.append(f"Ticker {terminos['ticker']} tomado del Aviso de Resultado: confirmalo.")
+    else:
+        av.append("Falta el ticker (A3 no lo informa): completalo al aprobar.")
+    return propuesta_final(item, terminos, request, av)
 
 
 # ============================================================
@@ -632,9 +883,8 @@ def candidatas(df: pd.DataFrame, hoy: date | None = None) -> list[dict]:
         liq = a3.parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
         if pd.isna(liq) or liq.date() < desde:
             continue
-        moneda = a3.normalizar_texto(item.get("moneda")).upper()
-        # A3 informa "ARS PESOS", "USD", "USD LINK" o "UVA": sólo interesan las de dólar.
-        if moneda in {"$", "ARS", "PESOS"} or "PESO" in moneda or moneda.startswith("ARS") or moneda == "UVA":
+        # A3 informa "ARS PESOS", "USD", "USD LINK" o "UVA": las UVA no son de ninguna familia de ON del monitor.
+        if a3.normalizar_texto(item.get("moneda")).upper() == "UVA":
             continue
         out.append(item)
     return out
@@ -642,30 +892,36 @@ def candidatas(df: pd.DataFrame, hoy: date | None = None) -> list[dict]:
 
 def proponer(item: dict, session: requests.Session) -> dict | None:
     titulo = a3.normalizar_texto(item.get("titulo"))
-    det = session.get(a3.DETALLE_URL.format(id=int(item["id"])), headers=a3.HEADERS, timeout=a3.TIMEOUT_SECONDS)
-    det.raise_for_status()
+    # MAE a veces contesta 500 o se cuelga: se reintenta antes de dejarla para la próxima corrida.
+    for intento in range(3):
+        try:
+            det = session.get(a3.DETALLE_URL.format(id=int(item["id"])), headers=a3.HEADERS, timeout=a3.TIMEOUT_SECONDS)
+            det.raise_for_status()
+            break
+        except requests.RequestException:
+            if intento == 2:
+                raise
+            time.sleep(3 * (intento + 1))
     det = det.json()
     det = det[0] if isinstance(det, list) and det else det
     archivos = det.get("archivos") if isinstance(det, dict) else []
     aviso = elegir_aviso_suscripcion(archivos)
-    if not aviso:
-        log(f"  [salteo] sin aviso de suscripción | {titulo}")
+    resultado = a3.elegir_aviso_resultado(archivos)
+    if not aviso and not resultado:
+        log(f"  [salteo] sin aviso de suscripción ni de resultado | {titulo}")
         return None
-    texto = a3.texto_pdf(a3.descargar_pdf_sharepoint(session, aviso["url"]))
+    # Sin suscripción publicada (Colgas, Sola y Brusa) se trata como una escaneada: todo sale del resultado.
+    texto = a3.texto_pdf(a3.descargar_pdf_sharepoint(session, aviso["url"])) if aviso else ""
     suscripcion_escaneada = len(texto.strip()) < 50
 
     # El Aviso de Resultado trae lo que en una emisión nueva se define en la licitación (tasa, vencimiento, fechas).
     texto_resultado, tasa_resultado = "", None
-    resultado = a3.elegir_aviso_resultado(archivos)
     if resultado:
         try:
             texto_resultado = a3.texto_pdf(a3.descargar_pdf_sharepoint(session, resultado["url"]))
             tasa_resultado = a3.tasa_desde_aviso(texto_resultado, titulo)
         except Exception as e:
             log(f"  Aviso de resultado: no se pudo leer ({e}) | {titulo}")
-    if tasa_resultado is not None and tasa_resultado > TASA_MAX_USD:
-        tasa_resultado = None
-
     liq = a3.parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
     # Si la suscripción es una imagen (Demagro, Rafaela), los términos salen del resultado.
     terminos = interpretar_aviso(texto_resultado if suscripcion_escaneada else texto, titulo,
@@ -678,14 +934,17 @@ def proponer(item: dict, session: requests.Session) -> dict | None:
             propuesta["advertencias"] = [
                 "Los dos avisos (suscripción y resultado) son imágenes escaneadas: no se pudo leer nada. "
                 "La moneda y el monto vienen de A3; cargá TyC y flujos a mano desde los PDFs."]
+        elif not aviso:
+            propuesta["advertencias"].append("MAE no tiene el Aviso de Suscripción: los términos salen del Aviso de "
+                                             "Resultado; revisá todo contra el PDF.")
         elif suscripcion_escaneada:
             propuesta["advertencias"].append("El Aviso de Suscripción es una imagen escaneada (sin texto): los términos "
                                              "salen del Aviso de Resultado; revisá todo contra el PDF.")
         elif resultado and len(texto_resultado.strip()) < 50:
             propuesta["advertencias"].append("El Aviso de Resultado es una imagen escaneada (sin texto): "
                                              "la tasa, el vencimiento y las fechas hay que confirmarlos a mano.")
-        propuesta["avisoUrl"] = aviso["url"]
-        propuesta["avisoNombre"] = aviso.get("nombre")
+        propuesta["avisoUrl"] = (aviso or resultado)["url"]
+        propuesta["avisoNombre"] = (aviso or resultado).get("nombre")
     return propuesta
 
 
@@ -742,9 +1001,11 @@ def main(argv: list[str] | None = None) -> int:
             if not p:
                 continue
             propuestas.append(p)
-            flujos = p["request"]["flujos"]
-            log(f"  Propuesta: {titulo} | {len(flujos)} flujos | cupón {p['request']['tyc']['cuponFijoPct']} | "
-                f"{p['request']['tyc']['tipoAjuste']} | {len(p['advertencias'])} advertencias")
+            flujos, tyc = p["request"]["flujos"], p["request"]["tyc"]
+            tasa = (f"spread {tyc.get('spreadTamar')}" if p["request"]["tipoInstrumento"] != "ON"
+                    else f"cupón {tyc.get('cuponFijoPct')} | {tyc.get('tipoAjuste')}")
+            log(f"  Propuesta: {titulo} | {p['request']['tipoInstrumento']} | {len(flujos)} flujos | {tasa} | "
+                f"{len(p['advertencias'])} advertencias")
             if aplicar:
                 r = enviar(p, token)
                 log(f"    monitor: {r}")

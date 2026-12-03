@@ -176,6 +176,99 @@ class AvisoSuscripcionTest(unittest.TestCase):
     def test_tasa_variable_no_se_propone(self):
         self.assertEqual(pf.tasa_fija("tamar privada mas un margen de 3,00%")[1], "VARIABLE")
 
+    # ------------------------------------------------------------------ ON en pesos
+
+    def test_margen_del_aviso_y_de_a3(self):
+        self.assertEqual(pf.margen_desde("10. margen aplicable : -1,50%. 11. fechas de pago"), -1.5)
+        self.assertEqual(pf.margen_desde("margen de corte de la clase xx: 3,99%. 9. fecha"), 3.99)
+        self.assertEqual(pf.margen_desde("margen diferencial de corte: 7,00%."), 7.0)
+        self.assertEqual(pf.margen_desde("margen aplicable del 4,00%. 9) fechas"), 4.0)
+        # La suscripción describe el margen sin número: no hay margen.
+        self.assertIsNone(pf.margen_desde("margen aplicable: es la cantidad de puntos basicos a ser adicionado"))
+        self.assertEqual(pf.margen_a3({"variableLicitar": "MARGEN", "valor_Corte": "MARGEN DE CORTE:  -0.5%"}), -0.5)
+        self.assertIsNone(pf.margen_a3({"variableLicitar": "MARGEN", "valor_Corte": "MARGEN DE CORTE:  %"}))
+
+    def test_referencia_de_la_on_en_pesos(self):
+        self.assertEqual(pf.referencia_pesos("tasa tamar privada mas el margen aplicable"), "TAMAR")
+        # Bizland: la describe sin nombrarla.
+        self.assertEqual(pf.referencia_pesos("promedio de la tasa mayorista argentina para depositos"), "TAMAR")
+        self.assertEqual(pf.referencia_pesos("", "tasa badlar bancos privados mas margen"), "BADLAR")
+        self.assertEqual(pf.referencia_pesos("tna caucion aplicable mas 15 puntos"), "CAUCION")
+        self.assertIsNone(pf.referencia_pesos("la tasa de referencia mas el margen aplicable"))
+
+    def test_on_tamar_con_margen_negativo_y_cuotas(self):
+        # Lodiser Clase I: aviso de resultado (la suscripción define la TAMAR), margen negativo, 3 cuotas.
+        res = ("AVISO DE RESULTADO. 7. Fecha de Emisión y Liquidación: 25 de agosto de 2026. 8. Fecha de "
+               "Vencimiento: 25 de agosto de 2028. 9. Fechas de Pago de Intereses: los intereses se pagarán "
+               "trimestralmente en las siguientes fechas: 25 de noviembre de 2026, 25 de febrero de 2027, 25 de mayo "
+               "de 2027, 25 de agosto de 2027, 25 de noviembre de 2027, 25 de febrero de 2028, 25 de mayo de 2028 y "
+               "25 de agosto de 2028.\n10. Margen Aplicable : -1,50%.\n11. Fechas de Pago de Amortización : en 3 pagos: "
+               "(i) 33% del valor nominal a ser realizado el 25 de febrero de 2028; (ii) 33% del valor nominal el 25 de "
+               "mayo de 2028; y (iii) el 34% del valor nominal el 25 de agosto de 2028.\n12. Ticker: LDS1L.")
+        sus = ("Obligaciones Negociables denominadas, integradas y pagaderas en Pesos, a tasa variable. "
+               "Tasa de Interés: Tasa TAMAR Privada más el Margen Aplicable. Base de cálculo: cantidad real de días "
+               "transcurridos/365.")
+        item = {"id": -732, "titulo": "ON BAJO IMPACTO LODISER CLASE I", "emisor": "LODISER S.A.",
+                "moneda": "ARS PESOS", "variableLicitar": "MARGEN", "valor_Corte": "MARGEN DE CORTE: -1.5%",
+                "fechaLiquidacion": "2026-08-25T03:00:00Z", "monto_Adjudicado": 4_000_000_000}
+        t = pf.interpretar_aviso(sus, item["titulo"], res)
+        p = pf.armar_propuesta(item, t, None)
+        r = p["request"]
+        self.assertEqual(r["tipoInstrumento"], "ON_TAMAR")
+        self.assertEqual(r["tyc"]["spreadTamar"], -0.015)
+        self.assertEqual(r["tyc"]["pagoInteres"], "TRIMESTRAL")
+        self.assertEqual(r["tyc"]["amortizacion"], "AMORTIZABLE")
+        self.assertEqual(r["tyc"]["baseCalculo"], "ACT/365")
+        self.assertEqual(r["maestro"]["instrumento"], "LODISER S.A. 2028 Tamar -1.50%")
+        self.assertEqual(r["maestro"]["ticker"], "LDS1L")
+        self.assertEqual([f["capital"] for f in r["flujos"]], [0, 0, 0, 0, 0, 33, 33, 34])
+        # Los intereses de una ON TAMAR los proyecta el monitor.
+        self.assertTrue(all(f["interes"] == 0 for f in r["flujos"]))
+
+    def test_cuadro_de_pago_de_servicios(self):
+        # SION Serie VI: cuadro con fechas dd-mm-aaaa, trimestral y después mensual con la amortización.
+        texto = pf.plano("Cuadro de pago de servicios\nFechas de Pago de \nServicios de Capital \nPorcentaje de \n"
+                         "Amortización \nFechas de Pago de \nServicios de Intereses \n  28-01-2027 \n  28-04-2027 \n"
+                         "28-07-2027 25% 28-07-2027 \n28-08-2027 25% 28-08-2027 \n28-09-2027 25% 28-09-2027 \n"
+                         "05-11-2027 25% 05-11-2027 \n \nLa fecha de este aviso es 05 de noviembre de 2026.")
+        fechas, capital = pf.cuadro_servicios(texto)
+        self.assertEqual(len(fechas), 6)
+        self.assertEqual(capital, {date(2027, 7, 28): 25.0, date(2027, 8, 28): 25.0,
+                                   date(2027, 9, 28): 25.0, date(2027, 11, 5): 25.0})
+
+    def test_lista_de_fechas_de_amortizacion_sin_porcentaje(self):
+        # Colgas: "9. Fechas de Amortización: 29 de enero de 2027, ..." -> cuotas iguales, con aviso.
+        cap, tipo, av = pf.amortizacion("29 de enero de 2027, 29 de abril de 2027, 29 de julio de 2027 y "
+                                        "29 de octubre de 2027.", date(2027, 10, 29))
+        self.assertEqual(tipo, "Amortizable")
+        self.assertEqual(sorted(cap.values()), [25.0, 25.0, 25.0, 25.0])
+        self.assertTrue(av)
+
+    def test_anual_de_la_tasa_no_es_la_periodicidad(self):
+        self.assertIsNone(pf.frecuencia_meses("a una tasa variable anual equivalente a la tamar"))
+        self.assertEqual(pf.frecuencia_meses("los intereses se pagaran en forma anual"), 12)
+        self.assertEqual(pf.frecuencia_meses("seran pagados trimestralmente"), 3)
+
+    def test_pago_unico_de_intereses_al_vencimiento(self):
+        sus = ("17) Fecha de Vencimiento: será en la fecha en que se cumplan 12 (doce) meses contados desde la Fecha "
+               "de Emisión. 22) Fechas de Pago de Intereses: los intereses serán pagaderos en un único pago, por "
+               "período vencido, en la Fecha de Vencimiento.")
+        t = pf.interpretar_aviso(sus, "ON DQD SERIE I", "", date(2026, 8, 27))
+        self.assertEqual(t["fechasInteres"], [date(2027, 8, 27)])
+
+    def test_vencimiento_sin_dos_puntos_en_el_bloque_de_la_clase(self):
+        # Arcor: clase 7 en dólares a 36 meses y clase 8 en pesos a 18, un bloque por clase sin ":" en los rótulos.
+        sus = ("Términos particulares de las Obligaciones Negociables Clase 7\n1. Moneda dólares.\n"
+               "7. Fecha de Vencimiento de la Clase 7 el día en que se cumplan 36 meses contados desde la Fecha de "
+               "Emisión.\nTérminos particulares de las Obligaciones Negociables Clase 8\n1. Moneda pesos.\n"
+               "6. Fecha de Vencimiento de la Clase 8 el día en que se cumplan 18 meses contados desde la Fecha de "
+               "Emisión.\n10. Fechas de Pago de Intereses de la Clase 8 Los intereses serán pagados trimestralmente.")
+        t = pf.interpretar_aviso(sus, "ON ARCOR CLASE 8", "", date(2026, 10, 5))
+        self.assertEqual(t["vencimiento"], date(2028, 4, 5))
+        self.assertEqual(t["frecuenciaMeses"], 3)
+        self.assertEqual(pf.interpretar_aviso(sus, "ON ARCOR CLASE 7", "", date(2026, 10, 5))["vencimiento"],
+                         date(2029, 10, 5))
+
 
 if __name__ == "__main__":
     unittest.main()
