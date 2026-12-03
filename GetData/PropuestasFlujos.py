@@ -8,7 +8,7 @@ Para cada ON corporativa en dólares (hard dollar o dólar linked) liquidada hac
      base de cálculo, moneda y ley (si la tasa se licitó, la toma del Aviso de Resultado);
   3) arma TyC + cronograma por VN 100, como los carga Estación de carga;
   4) lo manda al monitor como PROPUESTA. No se carga nada: un admin la revisa, completa el ticker
-     y la aprueba (o la rechaza) desde Estación de carga. El monitor les avisa por mail.
+     y la aprueba (o la rechaza) desde Estación de carga. El monitor les avisa con un aviso en la esquina (Novedades, sólo admins).
 
 Uso:
     python GetData/PropuestasFlujos.py            # en seco: imprime las propuestas
