@@ -115,12 +115,57 @@ def emision_de(datos: dict, emisiones: list[dict]) -> dict | None:
     return candidatas[0] if candidatas and len(especies) == 1 else None
 
 
+_LEGALES = {"S", "A", "SA", "SAU", "U", "SRL", "R", "L", "SAS", "SOCIEDAD", "ANONIMA", "UNIPERSONAL", "SAIC",
+            "SAICF", "SACIF", "SACI", "SAICA", "SAIC", "SCA", "Y", "CIA", "COMPANIA"}
+
+
+def _nombre(emisor) -> str:
+    """'GENNEIA S.A.' -> 'GENNEIA': sin tildes, puntos ni tipo societario."""
+    palabras = re.sub(r"[^A-Z0-9 ]", " ", _plano(emisor)).split()
+    while palabras and palabras[-1] in _LEGALES:
+        palabras.pop()
+    return " ".join(palabras)
+
+
+def sector_del_emisor(emisor, sectores: list[dict]) -> dict | None:
+    """
+    Cómo muestra el monitor a este emisor si ya tiene ON cargadas: {"sector": ..., "sectores": [...], "emisores": [...],
+    "tickers": ...}. "sectores" trae más de uno si ya está cargado con dos distintos. None si es un emisor nuevo.
+    """
+    propio = _nombre(emisor)
+    if not propio:
+        return None
+    iguales = [x for x in sectores
+               if (n := _nombre(x.get("emisor"))) and (n == propio or n.startswith(propio + " ")
+                                                       or propio.startswith(n + " "))]
+    distintos = sorted({x["sector"] for x in iguales if x.get("sector")})
+    if not distintos:
+        return None
+    return {"sector": distintos[0] if len(distintos) == 1 else None, "sectores": distintos,
+            "emisores": sorted({x["emisor"] for x in iguales}),
+            "tickers": " ".join(x.get("tickers") or "" for x in iguales).split()}
+
+
+def sectores_monitor(token: str) -> list[dict]:
+    """El sector con el que el monitor ya muestra a cada emisor de ON (vacío si no responde)."""
+    try:
+        resp = requests.get(f"{pf.BASE_URL}/api/admin/sync/on-sectores", headers={"X-Agent-Token": token}, timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        print(f"AVISO: no pude leer los sectores del monitor ({e}).")
+        return []
+
+
 def _datos(a3id: int, item: dict) -> dict:
-    """Lo de A3 más la emisión de MAE guardada al preparar (para los controles)."""
+    """Lo de A3 más la emisión de MAE y el sector del monitor guardados al preparar (para los controles)."""
     datos = pf.datos_a3(item)
     archivo = CARPETA / str(a3id) / "mae_emision.json"
     if archivo.exists():
         datos["mae"] = json.loads(archivo.read_text(encoding="utf-8"))
+    archivo = CARPETA / str(a3id) / "sector_monitor.json"
+    if archivo.exists():
+        datos["sectorMonitor"] = json.loads(archivo.read_text(encoding="utf-8"))
     return datos
 
 
@@ -149,6 +194,8 @@ def preparar(dias: int, ids: list[int] | None) -> int:
     CARPETA.mkdir(exist_ok=True)
     indice, session = [], requests.Session()
     emisiones = emisiones_mae(session)
+    sectores = sectores_monitor(token) if token else []
+    _json(CARPETA / "sectores_monitor.json", sectores)
     for item in items:
         a3id = int(item["id"])
         d = CARPETA / str(a3id)
@@ -157,6 +204,8 @@ def preparar(dias: int, ids: list[int] | None) -> int:
         mae = emision_de(datos, emisiones)
         _json(d / "mae_emision.json", mae)
         datos["mae"] = mae
+        datos["sectorMonitor"] = sector_del_emisor(datos.get("emisor"), sectores)
+        _json(d / "sector_monitor.json", datos["sectorMonitor"])
         _json(d / "a3.json", {**datos, "id": a3id})
         try:
             leido = pf.leer(item, session)

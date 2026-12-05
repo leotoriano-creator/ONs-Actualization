@@ -110,6 +110,42 @@ class DudasTest(unittest.TestCase):
         self.assertEqual(rc.dias_habiles_desde("2026-12-07", hoy), 0)
 
 
+SECTORES_MONITOR = [
+    {"emisor": "GENNEIA S.A.", "sector": "Electricidad", "crudo": "Energia", "tickers": "GNCXO GN49O"},
+    {"emisor": "BANCO BBVA ARGENTINA S.A.", "sector": "Finanzas", "crudo": "Bancos", "tickers": "BF37O"},
+    {"emisor": "Crédito Directo S.A.", "sector": "Finanzas", "crudo": "Financiero", "tickers": "CXCWO"},
+    {"emisor": "LOMA NEGRA C.I.A.S.A.", "sector": "Materiales", "crudo": None, "tickers": "LOC5O"},
+    {"emisor": "LOMA NEGRA", "sector": "Construcción", "crudo": "Construccion", "tickers": "LOC6O"},
+]
+
+
+class SectorTest(unittest.TestCase):
+    def test_el_emisor_cargado_se_reconoce_aunque_cambie_la_escritura(self):
+        self.assertEqual(rc.sector_del_emisor("GENNEIA", SECTORES_MONITOR)["sector"], "Electricidad")
+        self.assertEqual(rc.sector_del_emisor("CREDITO DIRECTO S.A.", SECTORES_MONITOR)["sector"], "Finanzas")
+        self.assertEqual(rc.sector_del_emisor("BANCO BBVA ARGENTINA", SECTORES_MONITOR)["tickers"], ["BF37O"])
+        self.assertIsNone(rc.sector_del_emisor("ELCOR S.A.", SECTORES_MONITOR))
+        self.assertIsNone(rc.sector_del_emisor("BANCO DE VALORES S.A.", SECTORES_MONITOR))
+
+    def test_la_propuesta_usa_el_sector_que_ya_tiene_el_emisor(self):
+        genneia = rc.sector_del_emisor("GENNEIA S.A.", SECTORES_MONITOR)
+        self.assertEqual(ag._control_sector("Electricidad", genneia), [])
+        self.assertIn("usá ese", ag._control_sector("Diversificado", genneia)[0])
+        self.assertEqual(ag._control_sector("Industria", None), [])
+
+    def test_dos_sectores_para_el_mismo_emisor_se_marcan(self):
+        loma = rc.sector_del_emisor("LOMA NEGRA C.I.A.S.A.", SECTORES_MONITOR)
+        self.assertIsNone(loma["sector"])
+        self.assertIn("más de un sector", ag._control_sector("Materiales", loma)[0])
+
+    def test_el_control_corre_dentro_de_controles(self):
+        p = ag.completar(armar(), IA)
+        a3 = {**pf.datos_a3(ITEM), "sectorMonitor": rc.sector_del_emisor("GENNEIA", SECTORES_MONITOR)}
+        self.assertEqual(ag.controles(p, a3), [])
+        p["request"]["tyc"]["sector"] = "Diversificado"
+        self.assertTrue(any("no coincide con el que el monitor ya usa" in f for f in ag.controles(p, a3)))
+
+
 class CabeceraTest(unittest.TestCase):
     def test_corregida_cita_la_fuente(self):
         lector = armar({**IA, "ticker": None})

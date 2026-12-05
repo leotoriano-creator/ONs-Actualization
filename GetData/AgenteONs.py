@@ -172,6 +172,8 @@ def controles(propuesta: dict, a3: dict | None = None) -> list[str]:
             fallas.append("Falta el sector.")
         elif t.get("sector") not in SECTORES:
             fallas.append(f"El sector {t.get('sector')} no es de la taxonomía del monitor.")
+        else:
+            fallas += _control_sector(t.get("sector"), a3.get("sectorMonitor"))
         if not (t.get("calificacionRiesgo") or "").strip():
             fallas.append("Falta la calificación de riesgo.")
     elif tipo == "ON_TAMAR":
@@ -182,6 +184,21 @@ def controles(propuesta: dict, a3: dict | None = None) -> list[str]:
             fallas.append(f"El margen sobre TAMAR ({float(spread) * 100:.4g}%) no es razonable.")
     fallas += _control_corte(tipo, t, a3)
     return fallas
+
+
+def _control_sector(sector: str, monitor: dict | None) -> list[str]:
+    """Un emisor tiene un solo sector: si ya tiene ON en el monitor, el de la propuesta es el mismo."""
+    if not monitor or not monitor.get("sectores"):
+        return []
+    quien = ", ".join(monitor.get("emisores") or []) or "el emisor"
+    tickers = " ".join((monitor.get("tickers") or [])[:6])
+    if len(monitor["sectores"]) > 1:
+        return [f"{quien} ya está en el monitor con más de un sector ({' / '.join(monitor['sectores'])}; {tickers}): "
+                "hay que unificarlo."]
+    if sector != monitor["sectores"][0]:
+        return [f"El sector {sector} no coincide con el que el monitor ya usa para {quien} "
+                f"({monitor['sectores'][0]}; {tickers}): usá ese."]
+    return []
 
 
 def _control_corte(tipo: str, tyc: dict, a3: dict) -> list[str]:

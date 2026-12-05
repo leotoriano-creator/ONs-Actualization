@@ -69,6 +69,12 @@ El objetivo es que quede perfecto **sin** ayuda: una duda es el último recurso,
   (BYMA, CNV/AIF, la web del emisor o de los colocadores) y anotá la fuente en `cambios`. Si no hay ticker en
   ningún lado, se sigue buscando en las corridas siguientes (ver "Dudas", punto 4). Si el aviso y MAE no
   coinciden, los controles lo marcan: releé y explicá cuál es el correcto.
+- **Sector: el mismo que ya usa el monitor.** Si el emisor ya tiene ON cargadas, `sector_monitor.json` trae el
+  sector con el que la app lo muestra: usá ése, aunque vos lo clasificarías distinto (el control lo exige). Si es un
+  emisor nuevo, elegilo de la lista de abajo mirando cómo están clasificadas en `revision/sectores_monitor.json`
+  las empresas que hacen lo mismo (si los bancos y financieras están como Finanzas, otro banco también; si las
+  petroleras están como Petróleo y Gas, otra petrolera también). Anotá en `cambios` con qué empresas comparaste.
+  Si el monitor tiene al emisor con dos sectores distintos, es una duda para el admin.
 - **Nada inventado.** Si un dato no está, `null` y explicalo en `dudas`. Cada dato que cambies o completes
   respecto del lector va en `cambios` con la cita textual (o la URL).
 - **El cronograma no se calcula a mano:** lo arma `armar` desde las fechas, amortizaciones, tasa y base.
