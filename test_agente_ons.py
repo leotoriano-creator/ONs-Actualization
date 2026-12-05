@@ -3,6 +3,8 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
+
 _spec = importlib.util.spec_from_file_location("pf", Path(__file__).parent / "GetData" / "PropuestasFlujos.py")
 pf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pf)
@@ -81,6 +83,31 @@ class ControlesTest(unittest.TestCase):
         f = ag.flujos_escalonados(t["inicioDevengamiento"], t, t["tramos"])
         self.assertAlmostEqual(f[0]["interes"], 2.5)
         self.assertAlmostEqual(f[2]["interes"], 4.0)
+
+
+_spec_rc = importlib.util.spec_from_file_location("rc", Path(__file__).parent / "GetData" / "RevisionClaude.py")
+rc = importlib.util.module_from_spec(_spec_rc)
+_spec_rc.loader.exec_module(rc)
+
+
+class DudasTest(unittest.TestCase):
+    def test_todo_cierra_se_manda_sin_mas(self):
+        self.assertIsNone(rc.puede_mandar([], [], False, 0))
+
+    def test_sin_resolver_no_se_manda_sin_la_marca_ni_sin_explicar(self):
+        self.assertIn("--con-dudas", rc.puede_mandar(["La tasa no coincide."], [], False, 5))
+        self.assertIn("explicada", rc.puede_mandar(["La tasa no coincide."], [], True, 5))
+        self.assertIsNone(rc.puede_mandar(["La tasa no coincide."], ["El aviso dice 7%: «Tasa: 7,00%»"], True, 0))
+
+    def test_lo_que_puede_aparecer_se_espera_el_plazo(self):
+        fallas, dudas = ["Falta el ticker.", "Falta el ISIN."], ["No está en los avisos, MAE ni internet."]
+        self.assertIn("próxima corrida", rc.puede_mandar(fallas, dudas, True, 1))
+        self.assertIsNone(rc.puede_mandar(fallas, dudas, True, 3))
+
+    def test_dias_habiles(self):
+        hoy = pd.Timestamp("2026-12-07", tz="America/Argentina/Buenos_Aires")   # lunes
+        self.assertEqual(rc.dias_habiles_desde("2026-12-03", hoy), 2)            # jueves → viernes, lunes
+        self.assertEqual(rc.dias_habiles_desde("2026-12-07", hoy), 0)
 
 
 class CabeceraTest(unittest.TestCase):

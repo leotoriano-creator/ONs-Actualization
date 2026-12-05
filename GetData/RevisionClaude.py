@@ -12,9 +12,12 @@ Herramientas de la revisión diaria de ON que hace Claude (instrucciones en REVI
         Lee revision/<a3Id>/terminos.json (lo escribe Claude), arma la ON con el mismo código del lector, corre los
         controles y deja revision/<a3Id>/propuesta.json. Imprime los controles que fallan y lo que cambió.
 
-    python GetData/RevisionClaude.py enviar <a3Id> [--con-pendientes]
-        Manda revision/<a3Id>/propuesta.json al monitor (queda para que un admin la apruebe). Sin ticker no se manda
-        nunca; con controles que fallan, sólo con --con-pendientes (quedan escritos en la propuesta).
+    python GetData/RevisionClaude.py enviar <a3Id> [--con-dudas]
+        Manda revision/<a3Id>/propuesta.json al monitor (queda para que un admin la apruebe). Si todo cierra, se manda
+        sin más. Si queda algo que la revisión no pudo resolver, sólo con --con-dudas y con las dudas explicadas en
+        terminos.json: el monitor se las muestra a los admins como pop-up. Lo que puede aparecer más adelante (ticker,
+        ISIN, calificación que MAE todavía no publicó) no se manda con dudas antes de PLAZO_DIAS hábiles desde la
+        liquidación: se sigue buscando en las corridas siguientes.
 
 Variables: AGENT_INGEST_TOKEN (para saber cuáles ya están y para enviar), MONITOR_BASE_URL.
 """
@@ -221,15 +224,42 @@ def armar(a3id: int) -> int:
     return 0 if not fallas else 2
 
 
-def enviar(a3id: int, con_pendientes: bool) -> int:
+PLAZO_DIAS = 3
+# Datos que MAE o el emisor publican días después de la liquidación: antes del plazo, se espera.
+_PUEDE_APARECER = ("Falta el ticker.", "Falta el ISIN.", "Falta la calificación de riesgo.")
+
+
+def dias_habiles_desde(fecha: str | None, hoy: pd.Timestamp | None = None) -> int | None:
+    if not fecha:
+        return None
+    hoy = (hoy or pd.Timestamp.now(tz="America/Argentina/Buenos_Aires")).tz_localize(None).normalize()
+    return max(len(pd.bdate_range(pd.Timestamp(fecha), hoy)) - 1, 0)
+
+
+def puede_mandar(fallas: list[str], dudas: list[str], con_dudas: bool, habiles: int | None) -> str | None:
+    """None si se puede mandar; si no, por qué no."""
+    if not fallas and not dudas:
+        return None
+    if not con_dudas:
+        return "quedan cosas sin resolver: releé los avisos; si de verdad no se resuelven, usá --con-dudas"
+    if not dudas:
+        return "con --con-dudas, cada duda tiene que estar explicada (con la cita) en dudas de terminos.json"
+    if fallas and all(f in _PUEDE_APARECER for f in fallas) and (habiles is None or habiles < PLAZO_DIAS):
+        return (f"lo que falta puede aparecer en MAE en los próximos días (liquidó hace {habiles} días hábiles, "
+                f"se espera {PLAZO_DIAS}): queda para la próxima corrida")
+    return None
+
+
+def enviar(a3id: int, con_dudas: bool) -> int:
     d = CARPETA / str(a3id)
     propuesta = json.loads((d / "propuesta.json").read_text(encoding="utf-8"))
-    if not (propuesta["request"]["maestro"].get("ticker") or "").strip():
-        print("No se manda: falta el ticker.")
-        return 1
-    fallas = ag.controles(propuesta, _datos(a3id, _items()[a3id]))
-    if fallas and not con_pendientes:
-        print("No se manda: hay controles que fallan (usá --con-pendientes si de verdad el aviso dice eso):")
+    terminos = json.loads((d / "terminos.json").read_text(encoding="utf-8")) if (d / "terminos.json").exists() else {}
+    datos = _datos(a3id, _items()[a3id])
+    fallas = ag.controles(propuesta, datos)
+    dudas = [str(x).strip() for x in terminos.get("dudas") or [] if str(x).strip()]
+    motivo = puede_mandar(fallas, dudas, con_dudas, dias_habiles_desde(datos.get("fechaLiquidacion")))
+    if motivo:
+        print(f"No se manda: {motivo}.")
         for f in fallas:
             print("  - " + f)
         return 1
@@ -237,6 +267,8 @@ def enviar(a3id: int, con_pendientes: bool) -> int:
     if not token:
         print("Falta AGENT_INGEST_TOKEN.")
         return 1
+    # Los admins ven las dudas como pop-up: primero lo que marcan los controles, después lo que explicó la revisión.
+    propuesta["dudas"] = fallas + [x for x in dudas if x not in fallas]
     print(f"Monitor: {pf.enviar(propuesta, token)}")
     return 0
 
@@ -251,13 +283,13 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("a3id", type=int)
     c = sub.add_parser("enviar")
     c.add_argument("a3id", type=int)
-    c.add_argument("--con-pendientes", action="store_true")
+    c.add_argument("--con-dudas", "--con-pendientes", dest="con_dudas", action="store_true")
     args = p.parse_args(argv)
     if args.accion == "preparar":
         return preparar(args.dias, args.id)
     if args.accion == "armar":
         return armar(args.a3id)
-    return enviar(args.a3id, args.con_pendientes)
+    return enviar(args.a3id, args.con_dudas)
 
 
 if __name__ == "__main__":

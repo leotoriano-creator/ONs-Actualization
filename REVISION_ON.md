@@ -26,9 +26,28 @@ Para cada carpeta `revision/<a3Id>/`:
 4. `python GetData/RevisionClaude.py armar <a3Id>`: arma la ON con el código del lector y corre los controles.
    Si algo falla, volvé a los avisos, corregí `terminos.json` y repetí. Revisá también el cronograma que imprime
    (fechas, VR, capital, intereses) contra el aviso, aunque los controles pasen.
-5. `python GetData/RevisionClaude.py enviar <a3Id>` cuando todos los controles pasan.
+5. `python GetData/RevisionClaude.py enviar <a3Id>` cuando todos los controles pasan y no quedan dudas.
+6. Si después de agotar todo (ver "Dudas") queda algo sin resolver: `enviar <a3Id> --con-dudas`. Los admins lo
+   ven como pop-up en la app y lo resuelven al aprobar.
 
-Al final, un resumen: cuántas se mandaron, cuáles no y por qué.
+Al final, un resumen: cuántas se mandaron, cuáles con dudas (y cuáles), cuáles no y por qué.
+
+## Dudas
+
+El objetivo es que quede perfecto **sin** ayuda: una duda es el último recurso, no un atajo.
+
+1. Antes de declarar una duda, agotá todo: releé los dos avisos completos (incluidas tablas, notas al pie y
+   anexos), `mae_emision.json`, el prospecto o suplemento si el aviso lo cita, y recién después internet (BYMA,
+   CNV/AIF, la web del emisor o de los colocadores).
+2. `dudas` es **sólo** lo que un admin tiene que decidir o completar. Lo que resolviste con una fuente no es una
+   duda: va en `cambios` con la cita (por ejemplo, el sector según la actividad del emisor).
+3. Cada duda dice qué falta o qué no cierra, dónde buscaste y, si hay dos cifras, cuál dice cada fuente con la
+   cita. Ejemplo: "Tasa: el Aviso de Resultado dice «Tasa Aplicable: 7,00%» y A3 informa corte 2,00%; usé 7%."
+4. Ticker, ISIN o calificación que todavía no aparecen: MAE suele publicarlos unos días después. `enviar` no
+   deja mandarlos con dudas hasta 3 días hábiles después de la liquidación; antes, quedan para la corrida
+   siguiente (que los vuelve a buscar). Pasado el plazo, se mandan con `--con-dudas` y el admin los completa.
+5. Lo que esperar no arregla (una tasa o un vencimiento que no cierran con A3, un cronograma raro), si ya
+   releíste todo y la duda sigue, se manda con `--con-dudas` sin esperar.
 
 ## Reglas
 
@@ -38,7 +57,7 @@ Al final, un resumen: cuántas se mandaron, cuáles no y por qué.
   Si algo no lo podés confirmar con una cita, no se manda.
 - **La tasa y el margen salen del aviso**, no de A3. Si no coinciden con el corte que informa A3, el control lo
   marca: releé el Aviso de Resultado. Si el aviso confirma su cifra, citalo en `dudas` y mandala con
-  `--con-pendientes`; si no queda claro cuál es la correcta, no se manda.
+  `--con-dudas`; si no queda claro cuál es la correcta, también va con `--con-dudas`, explicando las dos.
 - **Una clase por vez.** Un aviso puede traer varias clases: usá sólo la del título de A3. No mezcles fechas,
   tasas ni montos de otra clase.
 - **El Aviso de Resultado manda** sobre el de Suscripción: tasa o margen de corte, vencimiento, fechas
@@ -48,13 +67,13 @@ Al final, un resumen: cuántas se mandaron, cuáles no y por qué.
   en la Suscripción: "calificado ... AA+.ar por Moody's", "AA(arg) por FIX"). Si no figuran en los avisos, usá
   `mae_emision.json` (es el registro oficial de la emisión en MAE). Sólo si tampoco está, buscalos en internet
   (BYMA, CNV/AIF, la web del emisor o de los colocadores) y anotá la fuente en `cambios`. Si no hay ticker en
-  ningún lado, no se manda: queda para la corrida de mañana. Si el aviso y MAE no coinciden, los controles lo
-  marcan: releé y explicá cuál es el correcto.
+  ningún lado, se sigue buscando en las corridas siguientes (ver "Dudas", punto 4). Si el aviso y MAE no
+  coinciden, los controles lo marcan: releé y explicá cuál es el correcto.
 - **Nada inventado.** Si un dato no está, `null` y explicalo en `dudas`. Cada dato que cambies o completes
   respecto del lector va en `cambios` con la cita textual (o la URL).
 - **El cronograma no se calcula a mano:** lo arma `armar` desde las fechas, amortizaciones, tasa y base.
 - Si un control falla y el aviso realmente dice eso (por ejemplo A3 informa mal el vencimiento), explicalo en
-  `dudas` con la cita y mandala con `enviar <a3Id> --con-pendientes`: el admin lo ve escrito.
+  `dudas` con la cita y mandala con `enviar <a3Id> --con-dudas`: el admin lo ve en el pop-up.
 - Las UVA y las de pesos a tasa fija, BADLAR o caución se arman igual; quedan marcadas porque el monitor todavía
   no tiene familia para ellas.
 
