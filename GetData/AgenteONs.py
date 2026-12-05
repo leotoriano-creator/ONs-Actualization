@@ -1,40 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Agente de IA que revisa cada propuesta de ON antes de mandarla al monitor.
+Controles y armado de la revisión de ON que hace Claude (ver REVISION_ON.md y GetData/RevisionClaude.py).
 
-El lector (PropuestasFlujos.py) es rápido y barato, pero cada emisor escribe el aviso a su manera. El agente:
-  1) corre los controles de consistencia sobre la propuesta del lector (los mismos que pide Estación de carga y
-     varios más: cronograma, VR, capital 100, vencimiento contra A3, cupón, ISIN, ticker, sector, calificación);
-  2) le pasa a un modelo los PDFs (Suscripción y Resultado, también escaneados), la fila de A3 y lo que leyó el
-     lector, y le pide los términos correctos de ESA clase, con la cita del aviso para cada cosa que cambie;
-  3) arma la ON con esos términos con el mismo código del lector (el cronograma lo calcula Python, no el modelo)
-     y vuelve a correr los controles; si algo falla, le devuelve las fallas al modelo una vez más;
-  4) se queda con la versión que pasa los controles y deja en las advertencias qué corrigió y de dónde lo sacó.
-
-También resuelve las ON que el lector salteó (tasa variable, escaneadas, UVA, avisos raros). Nada se carga solo:
-la propuesta sigue yendo a Estación de carga para que un admin la apruebe.
-
-Variables:
-    OPENAI_API_KEY      (sin ella el agente no corre y la propuesta va como la armó el lector)
-    AGENTE_ON_MODELO    (default gpt-5.6-sol)
-    AGENTE_ON_ESFUERZO  (default high)
+  - controles(): todo lo que tiene que cerrar en una propuesta (los mismos que pide Estación de carga y varios
+    más: cronograma, VR, capital 100, vencimiento contra A3, intereses, ISIN, ticker, sector, calificación).
+  - terminos_desde_ia(): los términos que escribe Claude (terminos.json) al formato del lector, para que el
+    cronograma lo arme el mismo código (no se calcula a mano).
+  - cabecera(): las advertencias de la propuesta revisada, con lo que cambió y de dónde salió.
 """
 
 from __future__ import annotations
 
-import base64
-import json
-import os
 import re
-import time
-from datetime import date, timedelta
+from datetime import date
 
-import requests
-
-API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-MODELO = os.getenv("AGENTE_ON_MODELO", "gpt-5.6-sol").strip()
-ESFUERZO = os.getenv("AGENTE_ON_ESFUERZO", "high").strip()
-URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com").rstrip("/") + "/v1/responses"
 VN = 100.0
 # La pone PropuestasFlujos al cargar el agente: el mismo cálculo de días que arma el cronograma.
 fraccion = None
@@ -43,10 +22,6 @@ fraccion = None
 SECTORES = ["Petróleo y Gas", "Electricidad", "Gas", "Finanzas", "Real Estate", "Agroindustria",
             "Alimentos y Bebidas", "Consumo", "Materiales", "Construcción", "Infraestructura",
             "Telecomunicaciones", "Industria", "Tecnología", "Salud", "Entretenimiento", "Diversificado"]
-
-
-def disponible() -> bool:
-    return bool(API_KEY)
 
 
 # ============================================================
@@ -109,6 +84,13 @@ def controles(propuesta: dict, a3: dict | None = None) -> list[str]:
         fallas.append("Falta el ISIN.")
     elif not isin_valido(isin):
         fallas.append(f"El ISIN {isin} no es válido (largo o dígito verificador).")
+    mae = a3.get("mae") or {}
+    mae_ticker = (mae.get("especies") or "").strip().upper()
+    mae_isin = (mae.get("codigoISIN") or "").strip().upper()
+    if mae_ticker and ticker and ticker not in mae_ticker.split():
+        fallas.append(f"El ticker {ticker} no coincide con el de la emisión en MAE ({mae_ticker}).")
+    if mae_isin and isin and isin != mae_isin:
+        fallas.append(f"El ISIN {isin} no coincide con el de la emisión en MAE ({mae_isin}).")
     if not (t.get("emisor") or "").strip():
         fallas.append("Falta el emisor.")
 
@@ -217,112 +199,11 @@ def _control_intereses(flujos: list[dict], cupon: float, base: str, emision: dat
 
 
 # ============================================================
-# Modelo
-# ============================================================
-
-INSTRUCCIONES = """Sos analista de renta fija corporativa argentina y cargás obligaciones negociables (ON) en un sistema.
-Te paso los avisos oficiales de UNA licitación (Aviso de Suscripción y/o Aviso de Resultado, en PDF; pueden ser
-escaneados), lo que informa A3 Mercados de esa licitación y lo que leyó un lector automático.
-
-Tu tarea: devolver los términos y condiciones EXACTOS de la clase/serie del título de A3, leídos de los avisos.
-- Un aviso puede traer varias clases: usá sólo la del título. No mezcles fechas ni tasas de otra clase.
-- El Aviso de Resultado manda sobre el de Suscripción (tasa o margen de corte, vencimiento, fechas definitivas,
-  ticker, ISIN). A3 es la fuente oficial de la moneda, la liquidación y el monto adjudicado.
-- Fechas en formato AAAA-MM-DD. Porcentajes en puntos: 6,25% = 6.25; margen -1,50% = -1.5.
-- fechasInteres: TODAS las fechas de pago de intereses, incluida la del vencimiento. Si el aviso sólo da la
-  periodicidad, generalas desde el vencimiento hacia atrás hasta la emisión (o como diga el aviso).
-- amortizaciones: cada fecha de pago de capital con el porcentaje del valor nominal original; tienen que sumar 100.
-- tramosTasa: para tasa fija, un solo tramo desde el inicio de devengamiento; para escalonada, un tramo por cada
-  cambio de tasa con la fecha desde la que rige. Para pesos con TAMAR/BADLAR + margen, dejalo vacío y usá
-  referencia y margenPct.
-- inicioDevengamiento: desde cuándo corren los intereses (en una reapertura, la de las originales si así lo dice).
-- ticker: el código de especie de BYMA/A3 si figura en algún aviso; si no figura, null. Nunca lo inventes.
-- isin: si figura en algún aviso, tal cual; si no, null.
-- calificacion: la de esta clase (ej. "AA(arg)" de FIX), si figura; si no, null.
-- sector: elegí el de la empresa entre los de la lista, por su actividad.
-- cambios: por cada dato en el que corrijas o completes al lector, el campo, lo que tenía, lo que va y una cita
-  textual corta del aviso que lo respalda.
-- Si algo no figura o no se puede leer, null y explicalo en dudas. No inventes nada: cada dato sale de los avisos.
-- Si además te paso controles que fallaron, corregí lo que los cause; si el aviso realmente dice eso, explicalo
-  en dudas con la cita."""
-
-
-def _nullable(tipo, **extra):
-    return {"type": [tipo, "null"], **extra}
-
-
-def _esquema() -> dict:
-    fecha = {"type": ["string", "null"], "description": "AAAA-MM-DD"}
-    props = {
-        "legible": {"type": "boolean", "description": "si se pudieron leer los términos de la clase"},
-        "clase": _nullable("string"),
-        "ticker": _nullable("string"),
-        "isin": _nullable("string"),
-        "moneda": {"type": "string", "enum": ["USD", "ARS", "UVA"]},
-        "tipoAjuste": {"type": "string", "enum": ["HARD_DOLLAR", "DLK", "PESOS", "UVA"]},
-        "monedaPago": {"type": "string", "enum": ["USD", "ARS"]},
-        "ley": {"type": "string", "enum": ["Nacional", "Nueva York", "Otra"]},
-        "fechaEmision": fecha,
-        "inicioDevengamiento": fecha,
-        "vencimiento": fecha,
-        "tipoTasa": {"type": "string", "enum": ["FIJA", "ESCALONADA", "VARIABLE", "CERO"]},
-        "tramosTasa": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["desde", "tasaPct"],
-            "properties": {"desde": {"type": "string"}, "tasaPct": {"type": "number"}}}},
-        "referencia": {"type": ["string", "null"], "enum": ["TAMAR", "BADLAR", "CAUCION", "OTRA", None]},
-        "margenPct": _nullable("number"),
-        "base": {"type": "string", "enum": ["30/360", "ACT/365", "ACT/ACT", "ACT/360"]},
-        "fechasInteres": {"type": "array", "items": {"type": "string"}},
-        "amortizaciones": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["fecha", "pct"],
-            "properties": {"fecha": {"type": "string"}, "pct": {"type": "number"}}}},
-        "reapertura": {"type": "boolean"},
-        "emisionOriginales": fecha,
-        "calificacion": _nullable("string"),
-        "sector": {"type": ["string", "null"], "enum": SECTORES + [None]},
-        "cambios": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["campo", "antes", "despues", "cita"],
-            "properties": {"campo": {"type": "string"}, "antes": {"type": "string"},
-                           "despues": {"type": "string"}, "cita": {"type": "string"}}}},
-        "dudas": {"type": "array", "items": {"type": "string"}},
-    }
-    return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
-
-
-def _llamar(entrada: list[dict]) -> tuple[dict, dict]:
-    body = {
-        "model": MODELO,
-        "instructions": INSTRUCCIONES,
-        "input": entrada,
-        "store": False,
-        "reasoning": {"effort": ESFUERZO},
-        "text": {"format": {"type": "json_schema", "name": "terminos_on", "strict": True, "schema": _esquema()}},
-    }
-    for intento in range(3):
-        resp = requests.post(URL, json=body, headers={"Authorization": f"Bearer {API_KEY}"}, timeout=600)
-        if resp.status_code in (429, 500, 502, 503, 504) and intento < 2:
-            time.sleep(10 * (intento + 1))
-            continue
-        if resp.status_code >= 400:
-            raise RuntimeError(f"OpenAI HTTP {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
-        texto = "".join(c.get("text", "") for o in data.get("output", []) if o.get("type") == "message"
-                        for c in o.get("content", []) if c.get("type") == "output_text")
-        return json.loads(texto), data.get("usage") or {}
-    raise RuntimeError("OpenAI no respondió")
-
-
-def _pdf(nombre: str, contenido: bytes) -> dict:
-    return {"type": "input_file", "filename": nombre,
-            "file_data": "data:application/pdf;base64," + base64.b64encode(contenido).decode()}
-
-
-# ============================================================
 # De los términos del modelo a la propuesta
 # ============================================================
 
 def terminos_desde_ia(ia: dict) -> dict:
-    """Los términos del modelo en el formato de interpretar_aviso, para armar la ON con el mismo código."""
+    """Los términos de la revisión (terminos.json) en el formato de interpretar_aviso, para armar la ON con el mismo código."""
     venc = _fecha(ia.get("vencimiento"))
     emision = _fecha(ia.get("fechaEmision"))
     originales = _fecha(ia.get("emisionOriginales"))
@@ -377,12 +258,12 @@ def flujos_escalonados(inicio: date, terminos: dict, tramos: list[tuple[date, fl
 
 
 def _sin_relleno(av: list[str]) -> list[str]:
-    """Saca las advertencias del lector que el agente ya resolvió (ticker, sector, calificación)."""
+    """Saca las advertencias del lector que la revisión ya resolvió (ticker, sector, calificación)."""
     return [a for a in av if not re.match(r"(Falta el ticker|Ticker \w+ tomado)", a)]
 
 
 def completar(propuesta: dict, ia: dict) -> dict:
-    """Ticker, ISIN, sector y calificación del modelo sobre una propuesta (sin pisar lo que ya estaba bien)."""
+    """Ticker, ISIN, sector y calificación de la revisión sobre una propuesta (sin pisar lo que ya estaba bien)."""
     r = propuesta["request"]
     m, t = r["maestro"], r["tyc"]
     if ia.get("ticker"):
@@ -427,110 +308,22 @@ def diferencias(antes: dict | None, despues: dict) -> list[str]:
     return out
 
 
-def revisar(item: dict, propuesta: dict | None, pdfs: list[tuple[str, bytes]], armar, a3: dict, log) -> dict | None:
-    """
-    La propuesta revisada (o resuelta, si el lector no pudo), lista para mandar. `armar(item, terminos)` arma la
-    ON con el código del lector. Sin clave o sin PDFs, devuelve la del lector con sus controles a la vista.
-    """
-    titulo = a3.get("titulo") or ""
-    fallas_lector = controles(propuesta, a3) if propuesta else ["El lector no pudo armar esta ON."]
-    if not disponible() or not pdfs:
-        if propuesta and fallas_lector:
-            propuesta["advertencias"] = ["Sin revisión de IA" + (" (falta OPENAI_API_KEY)" if not disponible() else
-                                         " (no hay avisos para leer)") + ". Controles que fallan: "
-                                         + " ".join(fallas_lector)] + propuesta["advertencias"]
-        return propuesta
-
-    contexto = {
-        "a3": {k: a3.get(k) for k in ("titulo", "emisor", "moneda", "fechaLiquidacion", "fechaVencimiento",
-                                      "variableLicitar", "valor_Corte", "monto_Adjudicado")},
-        "sectores": SECTORES,
-        "lector": propuesta["request"] if propuesta else None,
-        "controles_que_fallan_en_el_lector": fallas_lector,
-    }
-    entrada = [{"role": "user", "content": [
-        {"type": "input_text", "text": json.dumps(contexto, ensure_ascii=False, default=str)}]
-        + [_pdf(n, b) for n, b in pdfs]}]
-
-    mejor, fallas_mejor, ia_final = None, None, None
-    for ronda in range(2):
-        try:
-            ia, uso = _llamar(entrada)
-        except Exception as e:  # el agente nunca frena la corrida: queda la del lector
-            log(f"    agente: error ({e}) | {titulo}")
-            break
-        log(f"    agente: ronda {ronda + 1} entrada={uso.get('input_tokens')} salida={uso.get('output_tokens')} | {titulo}")
-        if not ia.get("legible"):
-            ia_final = ia
-            break
-        terminos = terminos_desde_ia(ia)
-        nueva = armar(item, terminos)
-        if nueva is None:
-            ia_final = ia
-            break
-        if terminos["tipoTasa"] == "ESCALONADA" and terminos["tramos"] and terminos["inicioDevengamiento"]:
-            nueva["request"]["flujos"] = flujos_escalonados(terminos["inicioDevengamiento"], terminos, terminos["tramos"])
-            tramos_txt = ", ".join(f"{t}% desde {d:%d/%m/%Y}" for d, t in sorted(terminos["tramos"]))
-            nueva["request"]["tyc"]["cuponFijoPct"] = None
-            nueva["request"]["tyc"]["cuponDescripcion"] = f"Escalonada: {tramos_txt}"
-            nueva["advertencias"] = [a for a in nueva["advertencias"] if "escalonada" not in a.lower()]
-        completar(nueva, ia)
-        fallas = controles(nueva, a3)
-        if mejor is None or len(fallas) < len(fallas_mejor):
-            mejor, fallas_mejor, ia_final = nueva, fallas, ia
-        if not fallas:
-            break
-        entrada = entrada + [
-            {"role": "assistant", "content": [{"type": "output_text", "text": json.dumps(ia, ensure_ascii=False)}]},
-            {"role": "user", "content": [{"type": "input_text", "text":
-                "Con tus términos, estos controles fallan: " + " ".join(fallas)
-                + " Revisá los avisos y devolvé los términos corregidos (o explicá en dudas, con la cita, por qué "
-                  "el aviso realmente dice eso)."}]},
-        ]
-
-    if propuesta and mejor is None and ia_final is None:
-        return revisar_sin_ia(propuesta, fallas_lector)
-    if propuesta and (mejor is None or (not fallas_lector and fallas_mejor)):
-        # El lector pasa todo y la versión del modelo no (o el modelo no la pudo armar): manda el lector.
-        if ia_final:
-            completar(propuesta, ia_final)
-        fallas = controles(propuesta, a3)
-        cabeza = ("Revisada por IA: el lector pasa todos los controles." if not fallas
-                  else "Revisada por IA, con controles pendientes: " + " ".join(fallas))
-        propuesta["advertencias"] = [cabeza] + _dudas(ia_final) + propuesta["advertencias"]
-        return propuesta
-    if mejor is None:
-        log(f"  [agente] no pudo armar la ON | {titulo}")
-        return None
-
-    cambios = diferencias(propuesta, mejor)
-    citas = {c["campo"].lower(): c["cita"] for c in (ia_final or {}).get("cambios") or []}
-    if fallas_mejor:
-        cabeza = "Revisada por IA, con controles pendientes: " + " ".join(fallas_mejor)
-    elif propuesta is None:
-        cabeza = "Resuelta por IA (el lector no pudo leer esta ON): revisala contra el aviso."
+def cabecera(lector: dict | None, nueva: dict, fallas: list[str], terminos: dict) -> list[str]:
+    """Las advertencias de la propuesta revisada: qué hizo la revisión, qué cambió (con la cita) y las dudas."""
+    cambios = diferencias(lector, nueva)
+    citas = {c["campo"].lower(): c["cita"] for c in terminos.get("cambios") or []}
+    if fallas:
+        cabeza = "Revisada por Claude, con controles pendientes: " + " ".join(fallas)
+    elif lector is None:
+        cabeza = "Resuelta por Claude (el lector no pudo leer esta ON): todos los controles pasan."
     elif cambios:
-        cabeza = "Corregida por IA: pasa todos los controles."
+        cabeza = "Corregida por Claude: todos los controles pasan."
     else:
-        cabeza = "Revisada por IA: coincide con el lector y pasa todos los controles."
+        cabeza = "Revisada por Claude: coincide con el lector y todos los controles pasan."
     detalle = []
     for c in cambios:
         campo = c.split(":")[0].lower()
         cita = next((v for k, v in citas.items() if campo in k or k in campo), None)
-        detalle.append(f"Corregido: {c}" + (f" (aviso: \"{cita[:160]}\")" if cita else ""))
-    mejor["advertencias"] = [cabeza] + detalle + _dudas(ia_final) + _sin_relleno(mejor["advertencias"])
-    if propuesta:
-        for k in ("avisoUrl", "avisoNombre"):
-            mejor[k] = propuesta.get(k) or mejor.get(k)
-    return mejor
-
-
-def revisar_sin_ia(propuesta: dict, fallas: list[str]) -> dict:
-    if fallas:
-        propuesta["advertencias"] = ["La IA no pudo revisarla. Controles que fallan: " + " ".join(fallas)] \
-            + propuesta["advertencias"]
-    return propuesta
-
-
-def _dudas(ia: dict | None) -> list[str]:
-    return [f"Duda de la IA: {d}" for d in (ia or {}).get("dudas") or []]
+        detalle.append(f"Corregido: {c}" + (f" (fuente: \"{cita[:200]}\")" if cita else ""))
+    dudas = [f"Nota de la revisión: {d}" for d in terminos.get("dudas") or []]
+    return [cabeza] + detalle + dudas

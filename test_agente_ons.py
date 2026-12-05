@@ -67,60 +67,20 @@ class ControlesTest(unittest.TestCase):
         self.assertAlmostEqual(f[2]["interes"], 4.0)
 
 
-class RevisarTest(unittest.TestCase):
-    def setUp(self):
-        self.llamar, self.clave = ag._llamar, ag.API_KEY
-        ag.API_KEY = "x"
+class CabeceraTest(unittest.TestCase):
+    def test_corregida_cita_la_fuente(self):
+        lector = armar({**IA, "ticker": None})
+        lector["request"]["tyc"]["cuponFijoPct"] = 0.055   # el lector tomó la tasa de otra clase
+        nueva = ag.completar(armar(), IA)
+        av = ag.cabecera(lector, nueva, [], IA)
+        self.assertTrue(av[0].startswith("Corregida por Claude"))
+        self.assertTrue(any("ticker: None → GNCLO" in a or "ticker: vacío → GNCLO" in a for a in av))
+        self.assertTrue(any("Tasa de Corte: 6,25%" in a for a in av))
 
-    def tearDown(self):
-        ag._llamar, ag.API_KEY = self.llamar, self.clave
-
-    def test_corrige_al_lector_y_cita_el_aviso(self):
-        lector = armar({**IA, "tramosTasa": [{"desde": "2026-11-05", "tasaPct": 5.5}], "ticker": None})
-        # el lector se confundió de clase: tasa 5,5% y sin ticker
-        lector["request"]["tyc"]["cuponFijoPct"] = 0.055
-        ag._llamar = lambda entrada: (IA, {})
-        out = ag.revisar(ITEM, lector, [("a.pdf", b"%PDF")], pf.armar_con_terminos, pf.datos_a3(ITEM), lambda *_: None)
-        self.assertTrue(out["advertencias"][0].startswith("Corregida por IA"))
-        self.assertEqual(out["request"]["tyc"]["cuponFijoPct"], 0.0625)
-        self.assertTrue(any("ticker: vacío → GNCLO" in a for a in out["advertencias"]))
-        self.assertTrue(any("Tasa de Corte: 6,25%" in a for a in out["advertencias"]))
-
-    def test_resuelve_lo_que_el_lector_no_pudo(self):
-        ag._llamar = lambda entrada: (IA, {})
-        out = ag.revisar(ITEM, None, [("a.pdf", b"%PDF")], pf.armar_con_terminos, pf.datos_a3(ITEM), lambda *_: None)
-        self.assertTrue(out["advertencias"][0].startswith("Resuelta por IA"))
-        self.assertEqual(ag.controles(out, pf.datos_a3(ITEM)), [])
-
-    def test_si_falla_un_control_le_devuelve_las_fallas_al_modelo(self):
-        llamadas = []
-
-        def llamar(entrada):
-            llamadas.append(entrada)
-            if len(llamadas) == 1:
-                return {**IA, "vencimiento": "2030-11-05",
-                        "fechasInteres": IA["fechasInteres"] + ["2030-05-05", "2030-11-05"],
-                        "amortizaciones": [{"fecha": "2030-11-05", "pct": 100}]}, {}
-            return IA, {}
-        ag._llamar = llamar
-        out = ag.revisar(ITEM, None, [("a.pdf", b"%PDF")], pf.armar_con_terminos, pf.datos_a3(ITEM), lambda *_: None)
-        self.assertEqual(len(llamadas), 2)
-        self.assertIn("no coincide con el que informa A3", llamadas[1][-1]["content"][0]["text"])
-        self.assertEqual(out["request"]["maestro"]["fechaVencimiento"], "2029-11-05")
-
-    def test_sin_clave_va_la_del_lector_con_los_controles_a_la_vista(self):
-        ag.API_KEY = ""
-        lector = armar()
-        out = ag.revisar(ITEM, lector, [("a.pdf", b"%PDF")], pf.armar_con_terminos, pf.datos_a3(ITEM), lambda *_: None)
-        self.assertTrue(out["advertencias"][0].startswith("Sin revisión de IA"))
-
-    def test_un_error_del_modelo_no_frena_la_corrida(self):
-        def falla(entrada):
-            raise RuntimeError("timeout")
-        ag._llamar = falla
-        lector = armar()
-        out = ag.revisar(ITEM, lector, [("a.pdf", b"%PDF")], pf.armar_con_terminos, pf.datos_a3(ITEM), lambda *_: None)
-        self.assertIs(out, lector)
+    def test_resuelta_y_pendientes(self):
+        nueva = ag.completar(armar(), IA)
+        self.assertTrue(ag.cabecera(None, nueva, [], IA)[0].startswith("Resuelta por Claude"))
+        self.assertIn("controles pendientes", ag.cabecera(None, nueva, ["Falta el ISIN."], IA)[0])
 
 
 if __name__ == "__main__":

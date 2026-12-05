@@ -20,10 +20,9 @@ Uso:
 Variables:
     MONITOR_BASE_URL    (default https://api.alquimiaconsultora.com)
     AGENT_INGEST_TOKEN  (requerido con --apply; el mismo del agente de primario)
-    OPENAI_API_KEY      (agente de IA que revisa y resuelve cada ON: ver AgenteONs.py)
     PROPUESTAS_DIAS     (default 20: liquidaciones de los últimos N días; también incluye las próximas)
     PROPUESTAS_HILOS    (default 8: licitaciones que se leen en paralelo)
-    PROPUESTAS_APPLY    (true = como --apply, para RunAll en Railway)
+    PROPUESTAS_APPLY    (ya no se usa: las propuestas las revisa y manda Claude, ver REVISION_ON.md)
 """
 
 from __future__ import annotations
@@ -906,6 +905,12 @@ def candidatas(df: pd.DataFrame, hoy: date | None = None) -> list[dict]:
 
 
 def proponer(item: dict, session: requests.Session) -> dict | None:
+    """La propuesta del lector (None si no pudo armarla)."""
+    return leer(item, session)["propuesta"]
+
+
+def leer(item: dict, session: requests.Session) -> dict:
+    """Baja los avisos de la licitación y arma la propuesta del lector: {aviso, resultado, pdfs, propuesta}."""
     titulo = a3.normalizar_texto(item.get("titulo"))
     # MAE a veces contesta 500 o se cuelga: se reintenta antes de dejarla para la próxima corrida.
     for intento in range(3):
@@ -924,7 +929,7 @@ def proponer(item: dict, session: requests.Session) -> dict | None:
     resultado = a3.elegir_aviso_resultado(archivos)
     if not aviso and not resultado:
         log(f"  [salteo] sin aviso de suscripción ni de resultado | {titulo}")
-        return None
+        return {"aviso": None, "resultado": None, "pdfs": [], "propuesta": None}
     # Sin suscripción publicada (Colgas, Sola y Brusa) se trata como una escaneada: todo sale del resultado.
     pdf_suscripcion = a3.descargar_pdf_sharepoint(session, aviso["url"]) if aviso else None
     texto = a3.texto_pdf(pdf_suscripcion) if pdf_suscripcion else ""
@@ -964,12 +969,11 @@ def proponer(item: dict, session: requests.Session) -> dict | None:
         elif resultado and len(texto_resultado.strip()) < 50:
             propuesta["advertencias"].append("El Aviso de Resultado es una imagen escaneada (sin texto): "
                                              "la tasa, el vencimiento y las fechas hay que confirmarlos a mano.")
-    pdfs = [(n, b) for n, b in (("aviso_de_suscripcion.pdf", pdf_suscripcion), ("aviso_de_resultado.pdf", pdf_resultado)) if b]
-    propuesta = agente.revisar(item, propuesta, pdfs, armar_con_terminos, datos_a3(item), log)
     if propuesta:
         propuesta["avisoUrl"] = (aviso or resultado)["url"]
         propuesta["avisoNombre"] = (aviso or resultado).get("nombre")
-    return propuesta
+    pdfs = [(n, b) for n, b in (("aviso_de_suscripcion.pdf", pdf_suscripcion), ("aviso_de_resultado.pdf", pdf_resultado)) if b]
+    return {"aviso": aviso, "resultado": resultado, "pdfs": pdfs, "propuesta": propuesta}
 
 
 def datos_a3(item: dict) -> dict:
@@ -1024,7 +1028,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="manda las propuestas al monitor")
     parser.add_argument("--id", type=int, action="append", help="sólo estas licitaciones (id de A3, ej. -1086)")
     args = parser.parse_args(argv)
-    aplicar = args.apply or os.getenv("PROPUESTAS_APPLY", "false").strip().lower() in {"1", "true", "yes", "si", "sí"}
+    aplicar = args.apply
+    if os.getenv("PROPUESTAS_APPLY", "").strip().lower() in {"1", "true", "yes", "si", "sí"}:
+        log("PROPUESTAS_APPLY ya no manda nada: las propuestas las revisa y manda Claude (GetData/RevisionClaude.py).")
 
     try:
         if not A3_FILE.exists():
@@ -1046,8 +1052,6 @@ def main(argv: list[str] | None = None) -> int:
             if ya:
                 items = [i for i in items if int(i["id"]) not in ya]
                 log(f"Ya propuestas en el monitor: {len(ya)}. Quedan para leer: {len(items)}")
-        log("Agente de IA: " + (f"activo ({agente.MODELO})" if agente.disponible()
-                                else "apagado (falta OPENAI_API_KEY): van como las arma el lector"))
 
         # Cada licitación baja dos PDFs de SharePoint: se procesan en paralelo, una sesión por hilo.
         locales = threading.local()

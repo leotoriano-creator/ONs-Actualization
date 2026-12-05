@@ -7,7 +7,9 @@ Corre en orden:
     2) GetData/GetA3500&TAMAR.py
     3) ExcelModifier/ModifyExcelUSD&TAMAR.py
     4) ExcelModifier/ModifyExcel.py
-    5) GetData/PropuestasFlujos.py (opcional: propone flujos de ON al monitor)
+
+Las propuestas de ON nuevas (TyC + flujos para Estación de carga) ya no salen de acá: las arma, revisa y manda
+Claude en una tarea programada al cierre de cada día hábil (ver REVISION_ON.md).
 
 Railway:
     Start Command:
@@ -15,9 +17,6 @@ Railway:
 
     Variables:
         DATABASE_URL (o PGHOST/PGDATABASE/PGUSER/PGPASSWORD)
-        PROPUESTAS_APPLY=true + AGENT_INGEST_TOKEN para mandar las propuestas de flujos
-            (sin eso el paso 5 corre en seco)
-        OPENAI_API_KEY para que el agente de IA revise y resuelva cada ON (GetData/AgenteONs.py)
         EXCEL_UPDATE_ENABLED=true para volver a escribir el Excel de Drive
             (requiere GOOGLE_SERVICE_ACCOUNT_JSON). Por defecto sólo SQL.
 """
@@ -59,14 +58,6 @@ SCRIPTS = [
         "name": "Actualizar BASE ONs (SQL)",
         "path": EXCEL_MODIFIER_DIR / "ModifyExcel.py",
         "required_outputs": [],
-    },
-    {
-        # Lee el Aviso de Suscripción y propone TyC + flujos al monitor; un admin las aprueba.
-        # Opcional: si falla, no corta la carga de emisiones.
-        "name": "Proponer flujos de ON (Aviso de Suscripción)",
-        "path": GETDATA_DIR / "PropuestasFlujos.py",
-        "required_outputs": [],
-        "opcional": True,
     },
 ]
 
