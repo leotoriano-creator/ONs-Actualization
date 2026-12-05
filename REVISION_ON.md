@@ -69,6 +69,10 @@ El objetivo es que quede perfecto **sin** ayuda: una duda es el último recurso,
   (BYMA, CNV/AIF, la web del emisor o de los colocadores) y anotá la fuente en `cambios`. Si no hay ticker en
   ningún lado, se sigue buscando en las corridas siguientes (ver "Dudas", punto 4). Si el aviso y MAE no
   coinciden, los controles lo marcan: releé y explicá cuál es el correcto.
+- **Lo que ya está cargado no se propone.** `preparar` saltea las ON cuya emisión de MAE ya está en el monitor
+  (quedan en `revision/ya_cargadas.json`) y el control frena cualquier propuesta con un ticker o ISIN ya cargado
+  (`revision/on_cargadas.json`); `enviar` no la manda nunca. Las reaperturas (ADICIONALES) sí se proponen: comparten
+  ticker con la original. Contalas en el resumen como "ya cargadas".
 - **Sector: el mismo que ya usa el monitor.** Si el emisor ya tiene ON cargadas, `sector_monitor.json` trae el
   sector con el que la app lo muestra: usá ése, aunque vos lo clasificarías distinto (el control lo exige). Si es un
   emisor nuevo, elegilo de la lista de abajo mirando cómo están clasificadas en `revision/sectores_monitor.json`

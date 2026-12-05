@@ -93,6 +93,10 @@ def controles(propuesta: dict, a3: dict | None = None) -> list[str]:
         fallas.append(f"El ISIN {isin} no coincide con el de la emisión en MAE ({mae_isin}).")
     if not (t.get("emisor") or "").strip():
         fallas.append("Falta el emisor.")
+    previa = ya_cargada(ticker, isin, a3.get("cargadas") or [])
+    if previa and not propuesta.get("esReapertura"):
+        fallas.append(f"Esta ON ya está cargada en el monitor como {previa['ticker']} "
+                      f"({previa.get('emisor') or 's/emisor'}, {previa.get('tabla')}): no se propone de nuevo.")
 
     emision, vto = _fecha(t.get("fechaEmision")), _fecha(m.get("fechaVencimiento"))
     liq = _fecha(m.get("fechaLiquidacionEmision")) or _fecha(a3.get("fechaLiquidacion"))
@@ -184,6 +188,22 @@ def controles(propuesta: dict, a3: dict | None = None) -> list[str]:
             fallas.append(f"El margen sobre TAMAR ({float(spread) * 100:.4g}%) no es razonable.")
     fallas += _control_corte(tipo, t, a3)
     return fallas
+
+
+def _ticker_comparable(t) -> str:
+    """Mayúsculas y sin la confusión 0/O del final (SOC40 cargado a mano por SOC4O)."""
+    t = (t or "").strip().upper()
+    return t[:-1] + "O" if t.endswith("0") else t
+
+
+def ya_cargada(ticker, isin, cargadas: list[dict]) -> dict | None:
+    """La ON ya cargada en el monitor con este ticker o ISIN, o None."""
+    tks = {_ticker_comparable(t) for t in (ticker or "").split()}   # MAE puede traer varias especies
+    isin = (isin or "").strip().upper()
+    for c in cargadas:
+        if _ticker_comparable(c.get("ticker")) in tks or (isin and (c.get("isin") or "").strip().upper() == isin):
+            return c
+    return None
 
 
 def _control_sector(sector: str, monitor: dict | None) -> list[str]:

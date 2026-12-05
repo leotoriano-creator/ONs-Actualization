@@ -157,6 +157,22 @@ def sectores_monitor(token: str) -> list[dict]:
         return []
 
 
+def on_cargadas(token: str) -> list[dict]:
+    """Las ON corporativas que ya están cargadas en el monitor (ticker, ISIN, emisor)."""
+    try:
+        resp = requests.get(f"{pf.BASE_URL}/api/admin/sync/on-cargadas", headers={"X-Agent-Token": token}, timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        print(f"AVISO: no pude leer las ON cargadas del monitor ({e}).")
+        return []
+
+
+def _cargadas() -> list[dict]:
+    archivo = CARPETA / "on_cargadas.json"
+    return json.loads(archivo.read_text(encoding="utf-8")) if archivo.exists() else []
+
+
 def _datos(a3id: int, item: dict) -> dict:
     """Lo de A3 más la emisión de MAE y el sector del monitor guardados al preparar (para los controles)."""
     datos = pf.datos_a3(item)
@@ -166,6 +182,7 @@ def _datos(a3id: int, item: dict) -> dict:
     archivo = CARPETA / str(a3id) / "sector_monitor.json"
     if archivo.exists():
         datos["sectorMonitor"] = json.loads(archivo.read_text(encoding="utf-8"))
+    datos["cargadas"] = _cargadas()
     return datos
 
 
@@ -196,12 +213,23 @@ def preparar(dias: int, ids: list[int] | None) -> int:
     emisiones = emisiones_mae(session)
     sectores = sectores_monitor(token) if token else []
     _json(CARPETA / "sectores_monitor.json", sectores)
+    cargadas = on_cargadas(token) if token else []
+    _json(CARPETA / "on_cargadas.json", cargadas)
+    ya_cargadas = []
     for item in items:
         a3id = int(item["id"])
         d = CARPETA / str(a3id)
         d.mkdir(exist_ok=True)
         datos = pf.datos_a3(item)
         mae = emision_de(datos, emisiones)
+        # Si la emisión de MAE ya está cargada (y no es una reapertura), no hay nada que proponer.
+        previa = ag.ya_cargada((mae or {}).get("especies"), (mae or {}).get("codigoISIN"), cargadas)
+        if previa and "ADICIONAL" not in (datos.get("titulo") or "").upper():
+            ya_cargadas.append({"a3Id": a3id, "titulo": datos["titulo"], "cargadaComo": previa})
+            print(f"  {a3id} | {datos['titulo']} | ya está cargada como {previa['ticker']}: no se revisa")
+            if not any(d.iterdir()):
+                d.rmdir()
+            continue
         _json(d / "mae_emision.json", mae)
         datos["mae"] = mae
         datos["sectorMonitor"] = sector_del_emisor(datos.get("emisor"), sectores)
@@ -229,6 +257,7 @@ def preparar(dias: int, ids: list[int] | None) -> int:
         print(f"  {a3id} | {datos['titulo']} | {datos['moneda']} | PDFs: {len(leido['pdfs'])} | "
               f"lector: {'sí' if lector else 'no'} | {len(fallas)} controles fallan")
     _json(CARPETA / "indice.json", indice)
+    _json(CARPETA / "ya_cargadas.json", ya_cargadas)
     print(f"ON para revisar: {len(indice)}. Detalle en {CARPETA / 'indice.json'}")
     return 0
 
@@ -287,6 +316,8 @@ def dias_habiles_desde(fecha: str | None, hoy: pd.Timestamp | None = None) -> in
 
 def puede_mandar(fallas: list[str], dudas: list[str], con_dudas: bool, habiles: int | None) -> str | None:
     """None si se puede mandar; si no, por qué no."""
+    if any(f.startswith("Esta ON ya está cargada") for f in fallas):
+        return "ya está cargada en el monitor"
     if not fallas and not dudas:
         return None
     if not con_dudas:

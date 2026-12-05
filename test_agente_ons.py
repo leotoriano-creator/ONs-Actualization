@@ -146,6 +146,31 @@ class SectorTest(unittest.TestCase):
         self.assertTrue(any("no coincide con el que el monitor ya usa" in f for f in ag.controles(p, a3)))
 
 
+CARGADAS = [
+    {"ticker": "SOC40", "isin": None, "emisor": "Special Grains S.A - Petroagro S.A.", "tabla": "on_tyc"},
+    {"ticker": "CACEO", "isin": "AR0388712082", "emisor": "CAPEX", "tabla": "on_tyc"},
+    {"ticker": "MUC4O", "isin": None, "emisor": "HIJOS DE SALVADOR MUÑOZ", "tabla": "on_tamar_tyc"},
+]
+
+
+class YaCargadaTest(unittest.TestCase):
+    def test_se_reconoce_por_ticker_isin_o_el_cero_por_o(self):
+        self.assertEqual(ag.ya_cargada("SOC4O", None, CARGADAS)["ticker"], "SOC40")
+        self.assertEqual(ag.ya_cargada(None, "AR0388712082", CARGADAS)["ticker"], "CACEO")
+        self.assertEqual(ag.ya_cargada("MUC4O ", None, CARGADAS)["tabla"], "on_tamar_tyc")
+        self.assertEqual(ag.ya_cargada("VBC9D CACEO", None, CARGADAS)["ticker"], "CACEO")
+        self.assertIsNone(ag.ya_cargada("GNCLO", "AR0844430410", CARGADAS))
+
+    def test_una_ya_cargada_no_se_manda_nunca(self):
+        p = ag.completar(armar(), IA)
+        a3 = {**pf.datos_a3(ITEM), "cargadas": [{"ticker": "GNCLO", "isin": None, "emisor": "GENNEIA", "tabla": "on_tyc"}]}
+        fallas = ag.controles(p, a3)
+        self.assertTrue(fallas and fallas[0].startswith("Esta ON ya está cargada"))
+        self.assertEqual(rc.puede_mandar(fallas, ["duda"], True, 9), "ya está cargada en el monitor")
+        p["esReapertura"] = True   # una reapertura comparte ticker con la original: no es un duplicado
+        self.assertEqual(ag.controles(p, a3), [])
+
+
 class CabeceraTest(unittest.TestCase):
     def test_corregida_cita_la_fuente(self):
         lector = armar({**IA, "ticker": None})
