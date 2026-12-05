@@ -20,6 +20,7 @@ Uso:
 Variables:
     MONITOR_BASE_URL    (default https://api.alquimiaconsultora.com)
     AGENT_INGEST_TOKEN  (requerido con --apply; el mismo del agente de primario)
+    OPENAI_API_KEY      (agente de IA que revisa y resuelve cada ON: ver AgenteONs.py)
     PROPUESTAS_DIAS     (default 20: liquidaciones de los últimos N días; también incluye las próximas)
     PROPUESTAS_HILOS    (default 8: licitaciones que se leen en paralelo)
     PROPUESTAS_APPLY    (true = como --apply, para RunAll en Railway)
@@ -64,6 +65,16 @@ def _cargar_a3():
 
 a3 = _cargar_a3()
 log = a3.log
+
+
+def _cargar_agente():
+    spec = importlib.util.spec_from_file_location("agente_ons", SCRIPT_DIR / "AgenteONs.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+agente = _cargar_agente()
 
 
 # ============================================================
@@ -349,7 +360,12 @@ def fraccion(base: str, desde: date, hasta: date, frec_meses: int) -> float:
     if base == "ACT/ACT":
         nominal = (sumar_meses(desde, frec_meses) - desde).days or 1
         return (hasta - desde).days / nominal * frec_meses / 12
+    if base == "ACT/360":
+        return (hasta - desde).days / 360
     return (hasta - desde).days / 365
+
+
+agente.fraccion = fraccion
 
 
 def armar_flujos(inicio: date, fechas_interes: list[date], capital: dict[date, float], tasa_pct: float | None,
@@ -883,9 +899,8 @@ def candidatas(df: pd.DataFrame, hoy: date | None = None) -> list[dict]:
         liq = a3.parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
         if pd.isna(liq) or liq.date() < desde:
             continue
-        # A3 informa "ARS PESOS", "USD", "USD LINK" o "UVA": las UVA no son de ninguna familia de ON del monitor.
-        if a3.normalizar_texto(item.get("moneda")).upper() == "UVA":
-            continue
+        # A3 informa "ARS PESOS", "USD", "USD LINK" o "UVA". Las UVA no tienen familia en el monitor, pero igual se
+        # proponen (las resuelve el agente) para que un admin las vea.
         out.append(item)
     return out
 
@@ -911,22 +926,28 @@ def proponer(item: dict, session: requests.Session) -> dict | None:
         log(f"  [salteo] sin aviso de suscripción ni de resultado | {titulo}")
         return None
     # Sin suscripción publicada (Colgas, Sola y Brusa) se trata como una escaneada: todo sale del resultado.
-    texto = a3.texto_pdf(a3.descargar_pdf_sharepoint(session, aviso["url"])) if aviso else ""
+    pdf_suscripcion = a3.descargar_pdf_sharepoint(session, aviso["url"]) if aviso else None
+    texto = a3.texto_pdf(pdf_suscripcion) if pdf_suscripcion else ""
     suscripcion_escaneada = len(texto.strip()) < 50
 
     # El Aviso de Resultado trae lo que en una emisión nueva se define en la licitación (tasa, vencimiento, fechas).
-    texto_resultado, tasa_resultado = "", None
+    texto_resultado, tasa_resultado, pdf_resultado = "", None, None
     if resultado:
         try:
-            texto_resultado = a3.texto_pdf(a3.descargar_pdf_sharepoint(session, resultado["url"]))
+            pdf_resultado = a3.descargar_pdf_sharepoint(session, resultado["url"])
+            texto_resultado = a3.texto_pdf(pdf_resultado)
             tasa_resultado = a3.tasa_desde_aviso(texto_resultado, titulo)
         except Exception as e:
             log(f"  Aviso de resultado: no se pudo leer ({e}) | {titulo}")
     liq = a3.parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
     # Si la suscripción es una imagen (Demagro, Rafaela), los términos salen del resultado.
-    terminos = interpretar_aviso(texto_resultado if suscripcion_escaneada else texto, titulo,
-                                 texto_resultado, None if pd.isna(liq) else liq.date())
-    propuesta = armar_propuesta(item, terminos, tasa_resultado)
+    try:
+        terminos = interpretar_aviso(texto_resultado if suscripcion_escaneada else texto, titulo,
+                                     texto_resultado, None if pd.isna(liq) else liq.date())
+        propuesta = armar_propuesta(item, terminos, tasa_resultado)
+    except Exception as e:  # el lector se confundió: lo resuelve el agente
+        log(f"  [lector] error ({e}) | {titulo}")
+        propuesta = None
     if propuesta:
         if suscripcion_escaneada and (not resultado or len(texto_resultado.strip()) < 50):
             # Sin texto en ninguno de los dos: sólo se avisa que existe (moneda y monto de A3) para cargarla a mano.
@@ -943,9 +964,39 @@ def proponer(item: dict, session: requests.Session) -> dict | None:
         elif resultado and len(texto_resultado.strip()) < 50:
             propuesta["advertencias"].append("El Aviso de Resultado es una imagen escaneada (sin texto): "
                                              "la tasa, el vencimiento y las fechas hay que confirmarlos a mano.")
+    pdfs = [(n, b) for n, b in (("aviso_de_suscripcion.pdf", pdf_suscripcion), ("aviso_de_resultado.pdf", pdf_resultado)) if b]
+    propuesta = agente.revisar(item, propuesta, pdfs, armar_con_terminos, datos_a3(item), log)
+    if propuesta:
         propuesta["avisoUrl"] = (aviso or resultado)["url"]
         propuesta["avisoNombre"] = (aviso or resultado).get("nombre")
     return propuesta
+
+
+def datos_a3(item: dict) -> dict:
+    """Lo que informa A3 de la licitación, para los controles y el agente."""
+    liq, monto, _ = datos_licitacion(item)
+    vto = a3.parse_fecha_utc_a_fecha(item.get("fechaVencimiento"))
+    return {
+        "titulo": a3.normalizar_texto(item.get("titulo")), "emisor": a3.normalizar_texto(item.get("emisor")),
+        "moneda": a3.normalizar_texto(item.get("moneda")).upper(),
+        "fechaLiquidacion": liq.isoformat() if liq else None,
+        "fechaVencimiento": None if pd.isna(vto) else vto.date().isoformat(),
+        "variableLicitar": a3.normalizar_texto(item.get("variableLicitar")),
+        "valor_Corte": a3.normalizar_texto(item.get("valor_Corte")),
+        "monto_Adjudicado": None if pd.isna(monto) else float(monto),
+    }
+
+
+def armar_con_terminos(item: dict, terminos: dict) -> dict | None:
+    """La ON con los términos que leyó el agente, con el mismo código que el lector. Las UVA se marcan aparte."""
+    if a3.normalizar_texto(item.get("moneda")).upper() == "UVA":
+        p = armar_propuesta_pesos(item, {**terminos, "referencia": None, "margenResultado": None}, None)
+        p["request"]["tipoInstrumento"] = "ON_ARS_UVA"
+        p["advertencias"] = [a for a in p["advertencias"] if "tasa fija" not in a and "TAMAR" not in a]
+        p["advertencias"].insert(0, "ON en UVA: el monitor todavía no tiene una familia para cargarla. "
+                                    "Los términos y el cronograma (en UVA, VN 100) están listos para cuando la tenga.")
+        return p
+    return armar_propuesta(item, terminos, None)
 
 
 def enviar(propuesta: dict, token: str) -> dict:
@@ -954,6 +1005,18 @@ def enviar(propuesta: dict, token: str) -> dict:
     if resp.status_code >= 400:
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
     return resp.json()
+
+
+def ya_propuestas(token: str) -> set[int]:
+    """Las licitaciones de A3 que ya tienen propuesta en el monitor (vacío si el monitor no responde)."""
+    try:
+        resp = requests.get(f"{BASE_URL}/api/admin/sync/on-flow-proposals/ids",
+                            headers={"X-Agent-Token": token}, timeout=30)
+        resp.raise_for_status()
+        return {int(x) for x in resp.json()}
+    except Exception as e:
+        log(f"No pude pedir al monitor las ya propuestas ({e}): se leen todas.")
+        return set()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -977,6 +1040,14 @@ def main(argv: list[str] | None = None) -> int:
         token = os.getenv("AGENT_INGEST_TOKEN", "").strip()
         if aplicar and not token:
             raise RuntimeError("Falta AGENT_INGEST_TOKEN para mandar las propuestas.")
+        # Las que ya tienen propuesta en el monitor no se vuelven a leer: el agente cuesta y el monitor no las pisa.
+        if token and not args.id:
+            ya = ya_propuestas(token)
+            if ya:
+                items = [i for i in items if int(i["id"]) not in ya]
+                log(f"Ya propuestas en el monitor: {len(ya)}. Quedan para leer: {len(items)}")
+        log("Agente de IA: " + (f"activo ({agente.MODELO})" if agente.disponible()
+                                else "apagado (falta OPENAI_API_KEY): van como las arma el lector"))
 
         # Cada licitación baja dos PDFs de SharePoint: se procesan en paralelo, una sesión por hilo.
         locales = threading.local()
