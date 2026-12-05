@@ -300,7 +300,7 @@ def diferencias(antes: dict | None, despues: dict) -> list[str]:
     for nombre, (parte, campo) in CAMPOS:
         x, y = (a.get(parte) or {}).get(campo), (d.get(parte) or {}).get(campo)
         if x != y and y is not None:
-            out.append(f"{nombre}: {x if x is not None else 'vacío'} → {y}")
+            out.append(f"{nombre}: {x if x not in (None, '') else 'vacío'} → {y}")
     fa = [(f["fecha"], round(float(f["capital"]), 4), round(float(f["interes"]), 4)) for f in a.get("flujos") or []]
     fd = [(f["fecha"], round(float(f["capital"]), 4), round(float(f["interes"]), 4)) for f in d.get("flujos") or []]
     if fa != fd:
@@ -324,6 +324,6 @@ def cabecera(lector: dict | None, nueva: dict, fallas: list[str], terminos: dict
     for c in cambios:
         campo = c.split(":")[0].lower()
         cita = next((v for k, v in citas.items() if campo in k or k in campo), None)
-        detalle.append(f"Corregido: {c}" + (f" (fuente: \"{cita[:200]}\")" if cita else ""))
+        detalle.append(("Completado" if ": vacío →" in c else "Corregido") + f": {c}" + (f" (fuente: \"{cita[:200]}\")" if cita else ""))
     dudas = [f"Nota de la revisión: {d}" for d in terminos.get("dudas") or []]
     return [cabeza] + detalle + dudas
