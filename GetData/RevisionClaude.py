@@ -66,25 +66,50 @@ def emisiones_mae(session: requests.Session) -> list[dict]:
         return []
 
 
+_ROMANOS = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+
+
+def _numero_clase(token: str) -> str:
+    """'LXVIII' -> '68', '10' -> '10'; las letras sueltas que no son romanos (Clase W, Clase L) quedan igual."""
+    if token.isdigit():
+        return str(int(token))
+    if token and all(c in _ROMANOS for c in token) and len(token) > 1 or token in ("I", "V", "X"):
+        total = 0
+        for a, b in zip(token, token[1:] + " "):
+            v = _ROMANOS[a]
+            total += -v if b in _ROMANOS and _ROMANOS[b] > v else v
+        return str(total)
+    return token
+
+
+def _clases(texto: str) -> set[tuple[str, str]]:
+    """{('CLASE', '68'), ('SERIE', '1')}: clase y serie con el número normalizado (romano o arábigo)."""
+    return {(m.group(1), _numero_clase(m.group(2)))
+            for m in re.finditer(r"\b(CLASE|SERIE)\s+([A-Z0-9]+)\b", texto)}
+
+
 def emision_de(datos: dict, emisiones: list[dict]) -> dict | None:
-    """La emisión de MAE de esta licitación: misma clase/serie, mismo emisor y mismo vencimiento (±5 días)."""
+    """
+    La emisión de MAE de esta licitación: misma clase/serie (en romanos o arábigos), mismo emisor y mismo
+    vencimiento (±5 días). Una reapertura (ADICIONALES) comparte el ticker y el ISIN de la original.
+    """
     titulo = _plano(datos.get("titulo"))
     vto = pf.agente._fecha(datos.get("fechaVencimiento"))
     emisor = _plano(datos.get("emisor")).split()
+    propias = _clases(titulo)
     candidatas = []
     for e in emisiones:
-        clase = _plano(e.get("serieClase"))
-        if not clase or not re.search(r"\b" + re.escape(clase) + r"\b", titulo):
+        suyas = _clases(_plano(e.get("serieClase")) or _plano(e.get("titulo")))
+        if not suyas or suyas != propias:
             continue
         if emisor and emisor[0] not in _plano(e.get("titulo")) + " " + _plano(e.get("emisores")):
             continue
         evto = pf.agente._fecha(e.get("fechaVencimiento"))
-        if vto and evto and abs((evto - vto).days) > 5:
-            continue
-        if ("ADICIONAL" in titulo) != ("ADICIONAL" in _plano(e.get("titulo"))):
+        if not vto or not evto or abs((evto - vto).days) > 5:
             continue
         candidatas.append(e)
-    return candidatas[0] if len(candidatas) == 1 else None
+    especies = {(c.get("especies") or "").strip() for c in candidatas}
+    return candidatas[0] if candidatas and len(especies) == 1 else None
 
 
 def _datos(a3id: int, item: dict) -> dict:
