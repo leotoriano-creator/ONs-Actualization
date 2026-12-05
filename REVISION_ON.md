@@ -32,6 +32,13 @@ Al final, un resumen: cuántas se mandaron, cuáles no y por qué.
 
 ## Reglas
 
+- **No hay apuro.** La corrida puede tardar lo que haga falta; lo único que importa es que no haya errores.
+  Antes de `enviar`, volvé a comparar campo por campo la propuesta que imprime `armar` contra los avisos:
+  ticker, ISIN, emisión, vencimiento, tasa o margen, base, cada fecha de pago, cada amortización y el VR.
+  Si algo no lo podés confirmar con una cita, no se manda.
+- **La tasa y el margen salen del aviso**, no de A3. Si no coinciden con el corte que informa A3, el control lo
+  marca: releé el Aviso de Resultado. Si el aviso confirma su cifra, citalo en `dudas` y mandala con
+  `--con-pendientes`; si no queda claro cuál es la correcta, no se manda.
 - **Una clase por vez.** Un aviso puede traer varias clases: usá sólo la del título de A3. No mezcles fechas,
   tasas ni montos de otra clase.
 - **El Aviso de Resultado manda** sobre el de Suscripción: tasa o margen de corte, vencimiento, fechas

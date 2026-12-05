@@ -180,7 +180,26 @@ def controles(propuesta: dict, a3: dict | None = None) -> list[str]:
             fallas.append("Falta el margen sobre TAMAR.")
         elif abs(float(spread)) > 0.20:
             fallas.append(f"El margen sobre TAMAR ({float(spread) * 100:.4g}%) no es razonable.")
+    fallas += _control_corte(tipo, t, a3)
     return fallas
+
+
+def _control_corte(tipo: str, tyc: dict, a3: dict) -> list[str]:
+    """La tasa o el margen de la propuesta contra el corte que informa A3: si no coinciden, alguien tiene que mirarlo."""
+    licitada = (a3.get("variableLicitar") or "").upper()
+    m = re.search(r"(-?\d{1,3}(?:[.,]\d{1,4})?)\s*%", a3.get("valor_Corte") or "")
+    if not m:
+        return []
+    corte = float(m.group(1).replace(",", "."))
+    if "TASA" in licitada and tipo == "ON" and tyc.get("cuponFijoPct") is not None:
+        propia, que = float(tyc["cuponFijoPct"]) * 100, "La tasa"
+    elif "MARGEN" in licitada and tipo == "ON_TAMAR" and tyc.get("spreadTamar") is not None:
+        propia, que = float(tyc["spreadTamar"]) * 100, "El margen"
+    else:
+        return []
+    if abs(propia - corte) > 0.005:
+        return [f"{que} de la propuesta ({propia:.4g}%) no coincide con el corte que informa A3 ({corte:.4g}%)."]
+    return []
 
 
 def _control_intereses(flujos: list[dict], cupon: float, base: str, emision: date, frec: int) -> list[str]:

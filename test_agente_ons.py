@@ -58,6 +58,22 @@ class ControlesTest(unittest.TestCase):
                       "interés del pago 1"):
             self.assertIn(texto, fallas)
 
+    def test_la_tasa_del_aviso_no_la_pisa_a3_pero_se_marca(self):
+        item = {**ITEM, "valor_Corte": "TASA DE CORTE: 2.00%", "valor_corte_num": 2.0}
+        p = ag.completar(pf.armar_con_terminos(item, ag.terminos_desde_ia(IA)), IA)
+        self.assertAlmostEqual(p["request"]["tyc"]["cuponFijoPct"], 0.0625)
+        self.assertAlmostEqual(p["request"]["flujos"][0]["interes"], 3.125)
+        fallas = ag.controles(p, pf.datos_a3(item))
+        self.assertEqual(len(fallas), 1)
+        self.assertIn("no coincide con el corte que informa A3 (2%)", fallas[0])
+
+    def test_margen_distinto_del_corte_se_marca(self):
+        t = {"spreadTamar": 0.03}
+        self.assertEqual(ag._control_corte("ON_TAMAR", t, {"variableLicitar": "MARGEN",
+                                                            "valor_Corte": "MARGEN DE CORTE: 3.00%"}), [])
+        self.assertTrue(ag._control_corte("ON_TAMAR", t, {"variableLicitar": "MARGEN",
+                                                           "valor_Corte": "MARGEN DE CORTE: 4%"}))
+
     def test_escalonada_calcula_cada_tramo(self):
         ia = {**IA, "tipoTasa": "ESCALONADA",
               "tramosTasa": [{"desde": "2026-11-05", "tasaPct": 5}, {"desde": "2027-11-05", "tasaPct": 8}]}

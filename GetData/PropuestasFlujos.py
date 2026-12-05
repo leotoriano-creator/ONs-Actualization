@@ -1000,7 +1000,9 @@ def armar_con_terminos(item: dict, terminos: dict) -> dict | None:
         p["advertencias"].insert(0, "ON en UVA: el monitor todavía no tiene una familia para cargarla. "
                                     "Los términos y el cronograma (en UVA, VN 100) están listos para cuando la tenga.")
         return p
-    return armar_propuesta(item, terminos, None)
+    # La tasa que leyó el agente en los avisos es la definitiva: no la pisa el corte de A3 (si difieren, lo marca
+    # el control de corte y el agente lo explica con la cita).
+    return armar_propuesta(item, terminos, terminos.get("tasa"))
 
 
 def enviar(propuesta: dict, token: str) -> dict:
