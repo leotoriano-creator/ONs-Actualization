@@ -16,8 +16,8 @@ Railway:
     Variables:
         DATABASE_URL (o PGHOST/PGDATABASE/PGUSER/PGPASSWORD)
         PROPUESTAS_APPLY=true + AGENT_INGEST_TOKEN para mandar las propuestas de flujos
-        OPENAI_API_KEY para que el agente de IA revise y resuelva cada ON (GetData/AgenteONs.py)
             (sin eso el paso 5 corre en seco)
+        OPENAI_API_KEY para que el agente de IA revise y resuelva cada ON (GetData/AgenteONs.py)
         EXCEL_UPDATE_ENABLED=true para volver a escribir el Excel de Drive
             (requiere GOOGLE_SERVICE_ACCOUNT_JSON). Por defecto sólo SQL.
 """
