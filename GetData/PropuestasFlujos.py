@@ -883,12 +883,24 @@ def elegir_aviso_suscripcion(archivos: list[dict]) -> dict | None:
     return None
 
 
+# ON PyME (regímenes CNV de bajo y mediano impacto): se cargan en A3 para los totales emitidos, pero no se les
+# proponen flujos ni ticker/ISIN, porque casi no tienen mercado y no se usan en la calculadora (pedido del 11/12/2026).
+PYME_MARCAS = ("PYME", "BAJO IMPACTO", "MEDIANO IMPACTO")
+
+
+def es_pyme(item: dict) -> bool:
+    texto = plano(f"{a3.normalizar_texto(item.get('tipo'))} {a3.normalizar_texto(item.get('titulo'))}").upper()
+    return any(m in texto for m in PYME_MARCAS)
+
+
 def candidatas(df: pd.DataFrame, hoy: date | None = None) -> list[dict]:
     hoy = hoy or date.today()
     desde = hoy - timedelta(days=DIAS)
     out = []
     for item in df.to_dict("records"):
         if pd.isna(item.get("id")):
+            continue
+        if es_pyme(item):
             continue
         if "DESIERTA" in a3.normalizar_texto(item.get("valor_Corte")).upper():
             continue

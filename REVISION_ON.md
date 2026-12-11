@@ -51,6 +51,9 @@ El objetivo es que quede perfecto **sin** ayuda: una duda es el último recurso,
 
 ## Reglas
 
+- **Las ON PyME no se revisan.** Las de bajo o mediano impacto (o con "PYME" en el título) quedan en A3 para
+  los totales emitidos, pero no llevan flujos, ticker ni ISIN, y no se mandan al monitor: `preparar` las saltea y
+  `enviar` las rechaza. No las propongas ni declares dudas sobre ellas.
 - **No hay apuro.** La corrida puede tardar lo que haga falta; lo único que importa es que no haya errores.
   Antes de `enviar`, volvé a comparar campo por campo la propuesta que imprime `armar` contra los avisos:
   ticker, ISIN, emisión, vencimiento, tasa o margen, base, cada fecha de pago, cada amortización y el VR.

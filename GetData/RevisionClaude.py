@@ -202,6 +202,7 @@ def preparar(dias: int, ids: list[int] | None) -> int:
     pf.DIAS = dias
     todos = _items()
     items = [todos[i] for i in ids if i in todos] if ids else pf.candidatas(pd.DataFrame(list(todos.values())))
+    items = [i for i in items if not pf.es_pyme(i)]  # ni pedidas a mano: las PyME no llevan flujos
     token = os.getenv("AGENT_INGEST_TOKEN", "").strip()
     if token and not ids:
         ya = pf.ya_propuestas(token)
@@ -334,7 +335,11 @@ def enviar(a3id: int, con_dudas: bool) -> int:
     d = CARPETA / str(a3id)
     propuesta = json.loads((d / "propuesta.json").read_text(encoding="utf-8"))
     terminos = json.loads((d / "terminos.json").read_text(encoding="utf-8")) if (d / "terminos.json").exists() else {}
-    datos = _datos(a3id, _items()[a3id])
+    item = _items()[a3id]
+    if pf.es_pyme(item):
+        print("No se manda: es una ON PyME (bajo o mediano impacto); a esas no se les cargan flujos.")
+        return 1
+    datos = _datos(a3id, item)
     fallas = ag.controles(propuesta, datos)
     dudas = [str(x).strip() for x in terminos.get("dudas") or [] if str(x).strip()]
     motivo = puede_mandar(fallas, dudas, con_dudas, dias_habiles_desde(datos.get("fechaLiquidacion")))

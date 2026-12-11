@@ -270,5 +270,31 @@ class AvisoSuscripcionTest(unittest.TestCase):
                          date(2029, 10, 5))
 
 
+class OnPymeTest(unittest.TestCase):
+    """Las ON PyME (bajo o mediano impacto) quedan en A3 para los totales, pero no se les proponen flujos."""
+
+    def _item(self, id_, tipo, titulo):
+        return {"id": id_, "tipo": tipo, "titulo": titulo, "valor_Corte": "8,50%", "monto_Adjudicado": 1_000_000,
+                "fechaLiquidacion": "2026-12-01T00:00:00Z"}
+
+    def test_reconoce_pyme_por_tipo_o_titulo(self):
+        self.assertTrue(pf.es_pyme(self._item(1, "Privada - ON/VCP BAJO IMPACTO", "ON BAJO IMPACTO TOSTEX SERIE I")))
+        self.assertTrue(pf.es_pyme(self._item(2, "Privada - ON/VCP MEDIANO IMPACTO", "ON MEDIANO IMPACTO PROMEDON SERIE II")))
+        self.assertTrue(pf.es_pyme(self._item(3, "Privada - ON VS/SVS", "ON BAJO IMPACTO SVS SUMATORIA CLASE IX")))
+        self.assertTrue(pf.es_pyme(self._item(4, "Privada - ON", "ON PYME CNV GARANTIZADA VITALCAN SERIE I")))
+        self.assertFalse(pf.es_pyme(self._item(5, "Privada - ON", "ON GENNEIA CLASE L")))
+        self.assertFalse(pf.es_pyme(self._item(6, "Privada - ON VS/SVS", "ON GENNEIA CLASE L")))
+
+    def test_candidatas_saltea_las_pyme(self):
+        import pandas as pd
+        df = pd.DataFrame([
+            self._item(10, "Privada - ON", "ON GENNEIA CLASE L"),
+            self._item(11, "Privada - ON/VCP BAJO IMPACTO", "ON BAJO IMPACTO AUTOFERRO SERIE I"),
+            self._item(12, "Privada - ON/VCP MEDIANO IMPACTO", "ON MEDIANO IMPACTO CHAMICAL SOLAR I SERIE I"),
+        ])
+        ids = [int(i["id"]) for i in pf.candidatas(df, hoy=date(2026, 12, 11))]
+        self.assertEqual(ids, [10])
+
+
 if __name__ == "__main__":
     unittest.main()
