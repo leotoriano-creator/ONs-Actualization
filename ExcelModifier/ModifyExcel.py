@@ -31,6 +31,7 @@ import base64
 import math
 import hashlib
 import shutil
+import unicodedata
 from copy import copy
 from pathlib import Path
 from datetime import datetime, date
@@ -116,6 +117,8 @@ EXCEL_UPDATE_ENABLED = os.getenv("EXCEL_UPDATE_ENABLED", "false").strip().lower(
 # salteando las emisiones que ya existen. ON_SQL_DESDE=YYYY-MM-DD fuerza la fecha de corte.
 ON_SQL_DESDE = os.getenv("ON_SQL_DESDE", "").strip()
 ON_SQL_DIAS_MARGEN = int(os.getenv("ON_SQL_DIAS_MARGEN", "15"))
+# A3 puede corregir el nombre del emisor semanas después de la carga: ventana en la que se concilian los nombres.
+ON_SQL_DIAS_CONCILIACION = int(os.getenv("ON_SQL_DIAS_CONCILIACION", "60"))
 
 
 # ============================================================
@@ -432,6 +435,141 @@ def _clave_natural(fecha_liq, sociedad, serie_clase, moneda) -> tuple:
     )
 
 
+# Formas societarias, ya sin puntos: no distinguen a un emisor de otro.
+_FORMA_SOCIETARIA = re.compile(
+    r"\bSOCIEDAD ANONIMA(?: UNIPERSONAL)?\b"
+    r"|\bSOCIEDAD DE RESPONSABILIDAD LIMITADA\b"
+    r"|\bSOCIEDAD POR ACCIONES SIMPLIFICADA\b"
+    r"|\bS ?R ?L\b|\bS ?A(?: ?U| ?S)?\b"
+    r"|\bSA(?:CI|IC|CIF|ICF|CIFI|CIFIA|ICFIA|CIFYA|ICFYA|ICYF|CEI|CIA|ICA)\b"
+)
+
+
+def _emisor_en_palabras(sociedad) -> str:
+    s = unicodedata.normalize("NFKD", (_db_text(sociedad) or "").upper())
+    s = "".join(c for c in s if not unicodedata.combining(c)).replace(".", "").replace("\u00b4", "").replace("'", "")
+    return " ".join(re.sub(r"[^A-Z0-9]+", " ", s).split())
+
+
+def tiene_forma_societaria(sociedad) -> bool:
+    return bool(_FORMA_SOCIETARIA.search(_emisor_en_palabras(sociedad)))
+
+
+def emisor_base(sociedad) -> str:
+    """BETANIA CONSTRUCCIONES, Betania Construcciones S.R.L. y Betania Construcciones SRL son el mismo emisor."""
+    s = _emisor_en_palabras(sociedad)
+    return " ".join(_FORMA_SOCIETARIA.sub(" ", s).split()) or s
+
+
+def _clave_emision(fecha_liq, sociedad, serie_clase, moneda) -> tuple:
+    """Identidad de una emisión: liquidación, emisor sin forma societaria, clase y moneda."""
+    fecha, _, serie, mon = _clave_natural(fecha_liq, sociedad, serie_clase, moneda)
+    return fecha, emisor_base(sociedad), serie, mon
+
+
+def _condiciones(monto, tna, plazo, precio, margen) -> tuple:
+    return tuple(_as_hash_value(_to_db_decimal(x)) for x in (monto, tna, plazo, precio, margen))
+
+
+def _clave_fila(r) -> tuple:
+    return _clave_emision(r["Fecha de Emisión y Liquidación"], r["Sociedad"], r["Serie/Clase"], r["Moneda"])
+
+
+def quitar_repetidas_a3(df_base: pd.DataFrame) -> pd.DataFrame:
+    """Si A3 publica dos veces la misma emisión con el emisor escrito distinto, deja la que trae la forma societaria."""
+    elegidas = {}
+    for i, r in df_base.iterrows():
+        clave = _clave_fila(r) + _condiciones(
+            r["Monto nominal (moneda emisión)"], r["TNA inicial"], r["Plazo (meses)"], r["Precio de corte"], r["Margen"]
+        )
+        previa = elegidas.get(clave)
+        if previa is None:
+            elegidas[clave] = i
+            continue
+        if tiene_forma_societaria(r["Sociedad"]) and not tiene_forma_societaria(df_base.at[previa, "Sociedad"]):
+            elegidas[clave] = i
+        log(f"  = Repetida en A3, se carga una sola vez: {df_base.at[elegidas[clave], 'Sociedad']} | {r['Serie/Clase']}")
+    return df_base.loc[sorted(elegidas.values())].reset_index(drop=True)
+
+
+def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
+    """
+    Una emisión, una fila. Para las emisiones que A3 publica una sola vez:
+      - si en SQL hay varias filas con iguales condiciones y sólo cambia la forma societaria del emisor, queda la que
+        la tiene y las otras pasan a on_primaria_duplicados (se pueden restaurar);
+      - si A3 agregó la forma societaria (S.A., S.R.L.) después de la carga, se actualiza el nombre.
+    Si las condiciones difieren no toca nada y lo avisa en el log.
+    """
+    if df_base is None or df_base.empty:
+        return
+    en_a3 = {}
+    for _, r in df_base.iterrows():
+        en_a3.setdefault(_clave_fila(r), []).append(_db_text(r["Sociedad"]))
+    escribir = SQL_UPDATE_ENABLED and not DRY_RUN
+    prefijo = "" if escribir else "[sin escribir] "
+
+    conn = connect_db_sql()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT ctid::text, fecha_emision_liquidacion, sociedad, serie_clase, moneda,
+                           monto_nominal, tna_inicial, plazo_meses, precio_corte, margen
+                    FROM on_primaria
+                    WHERE fecha_emision_liquidacion >= %s
+                    ORDER BY fecha_emision_liquidacion, sociedad
+                    """ + (" FOR UPDATE" if escribir else ""),
+                    (min(k[0] for k in en_a3 if k[0] is not None),),
+                )
+                en_sql = {}
+                for f in cur.fetchall():
+                    en_sql.setdefault(_clave_emision(*f[1:5]), []).append(f)
+
+                for clave, nombres in en_a3.items():
+                    filas = en_sql.get(clave, [])
+                    if len(nombres) != 1 or not filas:
+                        continue
+                    nombre_a3 = nombres[0]
+                    if len({_condiciones(*f[5:]) for f in filas}) > 1:
+                        log(f"  ! Revisar: {nombre_a3} | {clave[2]} | {clave[0]} tiene {len(filas)} filas con condiciones distintas.")
+                        continue
+                    filas = sorted(filas, key=lambda f: (not tiene_forma_societaria(f[2]), f[2] != nombre_a3))
+                    queda, sobran = filas[0], filas[1:]
+                    for f in sobran:
+                        log(f"  - {prefijo}Duplicada, pasa a on_primaria_duplicados: {f[2]} | {f[3]} | {f[1]} (queda {queda[2]})")
+                        if not escribir:
+                            continue
+                        cur.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS on_primaria_duplicados (
+                                archivado_en timestamptz NOT NULL DEFAULT NOW(),
+                                queda text NOT NULL,
+                                fila jsonb NOT NULL
+                            )
+                            """
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO on_primaria_duplicados (queda, fila)
+                            SELECT %s, to_jsonb(o) FROM on_primaria o WHERE o.ctid = %s::tid
+                            """,
+                            (queda[2], f[0]),
+                        )
+                        if cur.rowcount != 1:
+                            raise RuntimeError(f"No se pudo archivar la fila duplicada de {f[2]}.")
+                        cur.execute("DELETE FROM on_primaria WHERE ctid = %s::tid", (f[0],))
+                    if tiene_forma_societaria(nombre_a3) and not tiene_forma_societaria(queda[2]):
+                        log(f"  ~ {prefijo}Emisor actualizado: {queda[2]} -> {nombre_a3} | {queda[3]} | {queda[1]}")
+                        if escribir:
+                            cur.execute(
+                                "UPDATE on_primaria SET sociedad = %s, updated_at = NOW() WHERE ctid = %s::tid",
+                                (nombre_a3, queda[0]),
+                            )
+    finally:
+        conn.close()
+
+
 def completar_tna_sql(df_base: pd.DataFrame) -> int:
     """
     Completa tna_inicial en filas que ya estaban en on_primaria sin TNA (licitaciones por precio
@@ -491,7 +629,8 @@ def ultima_liquidacion_sql():
         conn.close()
 
 
-def claves_existentes_sql(desde: date) -> set:
+def claves_existentes_sql(desde: date) -> dict:
+    """Emisiones ya cargadas: clave -> nombre del emisor tal como está en SQL."""
     conn = connect_db_sql()
     try:
         with conn.cursor() as cur:
@@ -503,7 +642,7 @@ def claves_existentes_sql(desde: date) -> set:
                 """,
                 (desde,),
             )
-            return {_clave_natural(*r) for r in cur.fetchall()}
+            return {_clave_emision(*r): r[1] for r in cur.fetchall()}
     finally:
         conn.close()
 
@@ -1492,6 +1631,15 @@ def actualizar_solo_sql(df_a3: pd.DataFrame) -> int:
         log(f"Última Fecha de Emisión y Liquidación en SQL: {pd.Timestamp(ultima).strftime('%Y-%m-%d')}")
         log(f"Reproceso desde: {desde.strftime('%Y-%m-%d')} ({ON_SQL_DIAS_MARGEN} días de margen)")
 
+    recientes = df_a3[
+        df_a3["fechaLiquidacion_dt"] >= pd.Timestamp.now().normalize() - pd.Timedelta(days=ON_SQL_DIAS_CONCILIACION)
+    ].copy()
+    if not recientes.empty:
+        try:
+            conciliar_emisores_sql(quitar_repetidas_a3(transformar_a_base(recientes)))
+        except Exception as e:  # la conciliación no frena la carga de emisiones nuevas
+            log(f"No se pudieron conciliar los nombres de emisores: {e!r}")
+
     df_nuevo = df_a3[df_a3["fechaLiquidacion_dt"] >= desde].copy()
     df_nuevo = df_nuevo.sort_values(
         by=["fechaLiquidacion_dt", "fechaInicio_dt", "emisor", "titulo"],
@@ -1503,16 +1651,13 @@ def actualizar_solo_sql(df_a3: pd.DataFrame) -> int:
         log("No hay filas de A3 en la ventana. Proceso finalizado OK.")
         return 0
 
-    df_base = transformar_a_base(df_nuevo)
+    df_base = quitar_repetidas_a3(transformar_a_base(df_nuevo))
 
     existentes = claves_existentes_sql(desde.date())
-    claves = df_base.apply(
-        lambda r: _clave_natural(
-            r["Fecha de Emisión y Liquidación"], r["Sociedad"], r["Serie/Clase"], r["Moneda"]
-        ),
-        axis=1,
-    )
-    ya_cargadas = claves.isin(existentes)
+    claves = [_clave_fila(r) for _, r in df_base.iterrows()]
+    ya_cargadas = pd.Series([k in existentes for k in claves], index=df_base.index)
+    # completar_tna_sql busca por nombre: se usa el que está en SQL, que puede diferir en la forma societaria.
+    df_base["Sociedad"] = [existentes.get(k, n) for k, n in zip(claves, df_base["Sociedad"])]
     log(f"Filas A3 en ventana: {len(df_base)} | ya en SQL: {int(ya_cargadas.sum())} | nuevas: {int((~ya_cargadas).sum())}")
     completar_tna_sql(df_base[ya_cargadas])
     df_base = df_base[~ya_cargadas].reset_index(drop=True)
