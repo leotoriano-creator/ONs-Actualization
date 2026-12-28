@@ -21,7 +21,9 @@ import io
 import os
 import re
 import sys
+import hashlib
 import json
+import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, timedelta
@@ -328,7 +330,7 @@ def bloque_de_la_clase(texto: str, clase: str) -> str:
 _ETIQUETA_MONTO = re.compile(
     r"((?:VALOR\s+NOMINAL|V/N|MONTO)(?:(?!RECIBID|OFERTAD|OFRECID|HASTA|CIRCULACI|\d\s?[.)]\s)[^:;$]){0,120}?"
     r"(?:A\s+EMITIRSE|A\s+SER\s+EMITID[OA]S?|EMITID[OA]S?|EMISI[ÓO]N|ADJUDICAD[OA]S?))"
-    r"\s*(?:SER[ÁA]\s+DE|ES\s+DE|DE)?\s*:?\s*(?:V/N\s*)?(?:U\.?\s?S\.?\s?\$|US\s?D|D[ÓO]LARES|AR\s?\$|\$)\s*"
+    r"\s*(?:\([^)\d]{0,60}\)\s*)?(?:SER[ÁA]\s+DE|ES\s+DE|DE)?\s*:?\s*(?:V/N\s*)?(?:U\.?\s?S\.?\s?\$|US\s?D|D[ÓO]LARES|AR\s?\$|\$)\s*"
     r"(\d{1,3}(?:[.,]\d{3})+)(?![.,]?\d)", re.I)
 
 
@@ -433,6 +435,53 @@ def texto_pdf(contenido: bytes) -> str:
     return "\n".join((p.extract_text() or "") for p in reader.pages)
 
 
+_OCR_LOCK = threading.Lock()
+_OCR_MOTOR = None
+_OCR_LEIDOS: dict = {}  # un aviso de varias clases se lee una sola vez
+OCR_MAX_PAGINAS = 10
+
+
+def es_pdf_escaneado(texto: str, paginas: int) -> bool:
+    return len("".join(texto.split())) < 100 * max(paginas, 1)
+
+
+def texto_ocr(contenido: bytes, escala: float = 2) -> str:
+    """Texto de un PDF escaneado: convierte cada página en imagen y la lee con OCR."""
+    global _OCR_MOTOR
+    import pypdfium2
+    from rapidocr import RapidOCR
+
+    clave = (hashlib.sha256(contenido).hexdigest(), escala)
+    with _OCR_LOCK:
+        if clave in _OCR_LEIDOS:
+            return _OCR_LEIDOS[clave]
+        if _OCR_MOTOR is None:
+            _OCR_MOTOR = RapidOCR(params={"Global.use_cls": False, "EngineConfig.onnxruntime.intra_op_num_threads": 4})
+        pdf = pypdfium2.PdfDocument(contenido)
+        try:
+            renglones = []
+            for n in range(min(len(pdf), OCR_MAX_PAGINAS)):
+                renglones.extend(_OCR_MOTOR(pdf[n].render(scale=escala).to_numpy()).txts or ())
+        finally:
+            pdf.close()
+        _OCR_LEIDOS[clave] = "\n".join(renglones)
+        return _OCR_LEIDOS[clave]
+
+
+def texto_aviso(contenido: bytes) -> tuple[str, bool]:
+    """(texto del aviso, True si hubo que leerlo con OCR)."""
+    import pypdf
+
+    texto = texto_pdf(contenido)
+    if not es_pdf_escaneado(texto, len(pypdf.PdfReader(io.BytesIO(contenido)).pages)):
+        return texto, False
+    try:
+        return texto_ocr(contenido), True
+    except Exception as e:
+        log(f"  Aviso escaneado: no se pudo leer con OCR ({e!r})")
+        return texto, False
+
+
 def _leer_cache() -> dict:
     try:
         return json.loads(AVISOS_CACHE_FILE.read_text(encoding="utf-8"))
@@ -485,7 +534,7 @@ def completar_tasas_desde_avisos(data: list[dict]) -> None:
                 log(f"  Aviso de resultado: todavía no está publicado | {titulo}")
                 continue
             leidas += 1
-            tasa = tasa_desde_aviso(texto_pdf(descargar_pdf_sharepoint(session, aviso["url"])), titulo)
+            tasa = tasa_desde_aviso(texto_aviso(descargar_pdf_sharepoint(session, aviso["url"]))[0], titulo)
         except Exception as e:
             log(f"  Aviso de resultado: no se pudo leer ({e}) | {titulo}")
             continue
@@ -515,8 +564,18 @@ def _leer_monto_aviso(item: dict):
         aviso = elegir_aviso_resultado(det.get("archivos") if isinstance(det, dict) else [])
         if not aviso:
             return None, ""
-        texto = " ".join(texto_pdf(descargar_pdf_sharepoint(session, aviso["url"])).split())
-        return monto_desde_aviso(texto, titulo), bloque_de_la_clase(texto, clase_desde_titulo(titulo))
+        contenido = descargar_pdf_sharepoint(session, aviso["url"])
+        texto, con_ocr = texto_aviso(contenido)
+        texto = " ".join(texto.split())
+        monto = monto_desde_aviso(texto, titulo)
+        if con_ocr:
+            log(f"  Aviso escaneado leído con OCR: {monto if monto is None else f'{monto:,}'} | {titulo}")
+            # Para contradecir a A3, una segunda lectura a otra resolución tiene que dar lo mismo.
+            if monto is not None and monto != pd.to_numeric(item.get("monto_Adjudicado"), errors="coerce") \
+                    and monto_desde_aviso(" ".join(texto_ocr(contenido, escala=3).split()), titulo) != monto:
+                log(f"  ! Las dos lecturas del aviso escaneado no coinciden | {titulo}")
+                return None, ""
+        return monto, bloque_de_la_clase(texto, clase_desde_titulo(titulo))
     except Exception as e:
         log(f"  Control de montos: no se pudo leer el aviso ({e}) | {titulo}")
         return None, ""

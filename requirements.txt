@@ -6,3 +6,6 @@ google-api-python-client
 google-auth
 psycopg2-binary
 pypdf
+rapidocr==3.10.1
+onnxruntime==1.32.0
+pypdfium2==5.16.1
