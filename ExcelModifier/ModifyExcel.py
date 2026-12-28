@@ -492,22 +492,14 @@ def quitar_repetidas_a3(df_base: pd.DataFrame) -> pd.DataFrame:
     return df_base.loc[sorted(elegidas.values())].reset_index(drop=True)
 
 
-def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
+def archivar_duplicados_sql() -> int:
     """
-    Una emisión, una fila. Para las emisiones que A3 publica una sola vez:
-      - si en SQL hay varias filas con iguales condiciones y sólo cambia la forma societaria del emisor, queda la que
-        la tiene y las otras pasan a on_primaria_duplicados (se pueden restaurar);
-      - si A3 agregó la forma societaria (S.A., S.R.L.) después de la carga, se actualiza el nombre.
-    Si las condiciones difieren no toca nada y lo avisa en el log.
+    Una emisión, una fila, en toda la historia. Son duplicadas las filas con igual liquidación, emisor (sin forma
+    societaria), clase, moneda, monto, tasa, plazo, precio y margen. Queda la que tiene la forma societaria y las otras
+    pasan a on_primaria_duplicados, de donde se pueden restaurar.
     """
-    if df_base is None or df_base.empty:
-        return
-    en_a3 = {}
-    for _, r in df_base.iterrows():
-        en_a3.setdefault(_clave_fila(r), []).append(_db_text(r["Sociedad"]))
     escribir = SQL_UPDATE_ENABLED and not DRY_RUN
-    prefijo = "" if escribir else "[sin escribir] "
-
+    archivadas = 0
     conn = connect_db_sql()
     try:
         with conn:
@@ -517,27 +509,22 @@ def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
                     SELECT ctid::text, fecha_emision_liquidacion, sociedad, serie_clase, moneda,
                            monto_nominal, tna_inicial, plazo_meses, precio_corte, margen
                     FROM on_primaria
-                    WHERE fecha_emision_liquidacion >= %s
-                    ORDER BY fecha_emision_liquidacion, sociedad
-                    """ + (" FOR UPDATE" if escribir else ""),
-                    (min(k[0] for k in en_a3 if k[0] is not None),),
+                    WHERE fecha_emision_liquidacion IS NOT NULL AND monto_nominal IS NOT NULL
+                      AND NULLIF(BTRIM(serie_clase), '') IS NOT NULL
+                    """ + (" FOR UPDATE" if escribir else "")
                 )
-                en_sql = {}
+                grupos = {}
                 for f in cur.fetchall():
-                    en_sql.setdefault(_clave_emision(*f[1:5]), []).append(f)
+                    grupos.setdefault(_clave_emision(*f[1:5]) + _condiciones(*f[5:]), []).append(f)
 
-                for clave, nombres in en_a3.items():
-                    filas = en_sql.get(clave, [])
-                    if len(nombres) != 1 or not filas:
+                for filas in grupos.values():
+                    if len(filas) == 1:
                         continue
-                    nombre_a3 = nombres[0]
-                    if len({_condiciones(*f[5:]) for f in filas}) > 1:
-                        log(f"  ! Revisar: {nombre_a3} | {clave[2]} | {clave[0]} tiene {len(filas)} filas con condiciones distintas.")
-                        continue
-                    filas = sorted(filas, key=lambda f: (not tiene_forma_societaria(f[2]), f[2] != nombre_a3))
-                    queda, sobran = filas[0], filas[1:]
+                    queda, *sobran = sorted(filas, key=lambda f: not tiene_forma_societaria(f[2]))
                     for f in sobran:
-                        log(f"  - {prefijo}Duplicada, pasa a on_primaria_duplicados: {f[2]} | {f[3]} | {f[1]} (queda {queda[2]})")
+                        archivadas += 1
+                        log(f"  - {'' if escribir else '[sin escribir] '}Duplicada, pasa a on_primaria_duplicados: "
+                            f"{f[2]} | {f[3]} | {f[1]} (queda {queda[2]})")
                         if not escribir:
                             continue
                         cur.execute(
@@ -559,12 +546,54 @@ def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
                         if cur.rowcount != 1:
                             raise RuntimeError(f"No se pudo archivar la fila duplicada de {f[2]}.")
                         cur.execute("DELETE FROM on_primaria WHERE ctid = %s::tid", (f[0],))
-                    if tiene_forma_societaria(nombre_a3) and not tiene_forma_societaria(queda[2]):
-                        log(f"  ~ {prefijo}Emisor actualizado: {queda[2]} -> {nombre_a3} | {queda[3]} | {queda[1]}")
+        return archivadas
+    finally:
+        conn.close()
+
+
+def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
+    """
+    Si A3 agregó la forma societaria (S.A., S.R.L.) después de la carga, actualiza el nombre en SQL. Si para una emisión
+    que A3 publica una sola vez hay varias filas con condiciones distintas, no toca nada y lo avisa en el log.
+    """
+    if df_base is None or df_base.empty:
+        return
+    en_a3 = {}
+    for _, r in df_base.iterrows():
+        en_a3.setdefault(_clave_fila(r), []).append(_db_text(r["Sociedad"]))
+    escribir = SQL_UPDATE_ENABLED and not DRY_RUN
+
+    conn = connect_db_sql()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT ctid::text, fecha_emision_liquidacion, sociedad, serie_clase, moneda
+                    FROM on_primaria
+                    WHERE fecha_emision_liquidacion >= %s
+                    """ + (" FOR UPDATE" if escribir else ""),
+                    (min(k[0] for k in en_a3 if k[0] is not None),),
+                )
+                en_sql = {}
+                for f in cur.fetchall():
+                    en_sql.setdefault(_clave_emision(*f[1:5]), []).append(f)
+
+                for clave, nombres in en_a3.items():
+                    filas = en_sql.get(clave, [])
+                    if len(nombres) != 1 or not filas:
+                        continue
+                    nombre_a3 = nombres[0]
+                    if len(filas) > 1:
+                        log(f"  ! Revisar: {nombre_a3} | {clave[2]} | {clave[0]} tiene {len(filas)} filas con condiciones distintas.")
+                        continue
+                    ctid, fecha, nombre_sql, serie, _ = filas[0]
+                    if tiene_forma_societaria(nombre_a3) and not tiene_forma_societaria(nombre_sql):
+                        log(f"  ~ {'' if escribir else '[sin escribir] '}Emisor actualizado: {nombre_sql} -> {nombre_a3} | {serie} | {fecha}")
                         if escribir:
                             cur.execute(
                                 "UPDATE on_primaria SET sociedad = %s, updated_at = NOW() WHERE ctid = %s::tid",
-                                (nombre_a3, queda[0]),
+                                (nombre_a3, ctid),
                             )
     finally:
         conn.close()
@@ -1634,11 +1663,12 @@ def actualizar_solo_sql(df_a3: pd.DataFrame) -> int:
     recientes = df_a3[
         df_a3["fechaLiquidacion_dt"] >= pd.Timestamp.now().normalize() - pd.Timedelta(days=ON_SQL_DIAS_CONCILIACION)
     ].copy()
-    if not recientes.empty:
-        try:
+    try:
+        log(f"SQL on_primaria: filas duplicadas archivadas: {archivar_duplicados_sql()}")
+        if not recientes.empty:
             conciliar_emisores_sql(quitar_repetidas_a3(transformar_a_base(recientes)))
-        except Exception as e:  # la conciliación no frena la carga de emisiones nuevas
-            log(f"No se pudieron conciliar los nombres de emisores: {e!r}")
+    except Exception as e:  # la limpieza no frena la carga de emisiones nuevas
+        log(f"No se pudieron limpiar duplicados o conciliar emisores: {e!r}")
 
     df_nuevo = df_a3[df_a3["fechaLiquidacion_dt"] >= desde].copy()
     df_nuevo = df_nuevo.sort_values(
