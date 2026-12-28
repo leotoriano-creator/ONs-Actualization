@@ -119,6 +119,8 @@ ON_SQL_DESDE = os.getenv("ON_SQL_DESDE", "").strip()
 ON_SQL_DIAS_MARGEN = int(os.getenv("ON_SQL_DIAS_MARGEN", "15"))
 # A3 puede corregir el nombre del emisor semanas después de la carga: ventana en la que se concilian los nombres.
 ON_SQL_DIAS_CONCILIACION = int(os.getenv("ON_SQL_DIAS_CONCILIACION", "60"))
+# Una ON con el monto en duda (repetido en otra clase) espera al aviso hasta estos días después de la liquidación.
+ON_SQL_DIAS_ESPERA_MONTO = int(os.getenv("ON_SQL_DIAS_ESPERA_MONTO", "5"))
 
 
 # ============================================================
@@ -475,6 +477,12 @@ def _clave_fila(r) -> tuple:
     return _clave_emision(r["Fecha de Emisión y Liquidación"], r["Sociedad"], r["Serie/Clase"], r["Moneda"])
 
 
+def mismo_emisor_con_otro_nombre(a, b) -> bool:
+    """'Transener S.A.' y 'Compañía de Transporte de Energía Eléctrica en Alta Tensión Transener S.A.'."""
+    a, b = set(emisor_base(a).split()), set(emisor_base(b).split())
+    return bool(a and b) and (a <= b or b <= a) and any(len(p) >= 4 for p in a & b)
+
+
 def quitar_repetidas_a3(df_base: pd.DataFrame) -> pd.DataFrame:
     """Si A3 publica dos veces la misma emisión con el emisor escrito distinto, deja la que trae la forma societaria."""
     elegidas = {}
@@ -551,16 +559,27 @@ def archivar_duplicados_sql() -> int:
         conn.close()
 
 
-def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
+_CORREGIBLES = (
+    ("monto_nominal", "Monto nominal (moneda emisión)"),
+    ("tna_inicial", "TNA inicial"),
+    ("precio_corte", "Precio de corte"),
+    ("plazo_meses", "Plazo (meses)"),
+    ("margen", "Margen"),
+)
+
+
+def conciliar_con_a3_sql(df_base: pd.DataFrame) -> None:
     """
-    Si A3 agregó la forma societaria (S.A., S.R.L.) después de la carga, actualiza el nombre en SQL. Si para una emisión
+    Lleva a SQL lo que A3 corrigió después de la carga: monto, tasa, plazo, precio, margen y la forma societaria del
+    emisor (S.A., S.R.L.). Un dato que A3 no informa nunca borra el que está cargado, y
+    el monto sólo se cambia si lo confirma el Aviso de Resultado. Si para una emisión
     que A3 publica una sola vez hay varias filas con condiciones distintas, no toca nada y lo avisa en el log.
     """
     if df_base is None or df_base.empty:
         return
     en_a3 = {}
     for _, r in df_base.iterrows():
-        en_a3.setdefault(_clave_fila(r), []).append(_db_text(r["Sociedad"]))
+        en_a3.setdefault(_clave_fila(r), []).append(r)
     escribir = SQL_UPDATE_ENABLED and not DRY_RUN
 
     conn = connect_db_sql()
@@ -569,7 +588,8 @@ def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT ctid::text, fecha_emision_liquidacion, sociedad, serie_clase, moneda
+                    SELECT ctid::text, fecha_emision_liquidacion, sociedad, serie_clase, moneda,
+                           monto_nominal, tna_inicial, precio_corte, plazo_meses, margen
                     FROM on_primaria
                     WHERE fecha_emision_liquidacion >= %s
                     """ + (" FOR UPDATE" if escribir else ""),
@@ -579,22 +599,39 @@ def conciliar_emisores_sql(df_base: pd.DataFrame) -> None:
                 for f in cur.fetchall():
                     en_sql.setdefault(_clave_emision(*f[1:5]), []).append(f)
 
-                for clave, nombres in en_a3.items():
+                for clave, de_a3 in en_a3.items():
                     filas = en_sql.get(clave, [])
-                    if len(nombres) != 1 or not filas:
+                    if len(de_a3) != 1 or not filas:
                         continue
-                    nombre_a3 = nombres[0]
+                    nombre_a3 = _db_text(de_a3[0]["Sociedad"])
                     if len(filas) > 1:
                         log(f"  ! Revisar: {nombre_a3} | {clave[2]} | {clave[0]} tiene {len(filas)} filas con condiciones distintas.")
                         continue
-                    ctid, fecha, nombre_sql, serie, _ = filas[0]
+                    ctid, fecha, nombre_sql, serie = filas[0][:4]
+                    cambios = {}
+                    for (columna, campo), actual in zip(_CORREGIBLES, filas[0][5:]):
+                        nuevo, viejo = _to_db_decimal(de_a3[0][campo]), _to_db_decimal(actual)
+                        if nuevo is None or (campo == "TNA inicial" and de_a3[0]["Tasa"] == "Variable"):
+                            continue
+                        tolerancia = Decimal(1) if columna == "plazo_meses" else abs(nuevo) * Decimal("0.0001")
+                        if viejo is None or abs(nuevo - viejo) > tolerancia:
+                            if columna == "monto_nominal" and not de_a3[0].get("Monto confirmado"):
+                                log(f"  ! Revisar monto: cargado {viejo}, A3 {nuevo}, sin aviso que lo confirme | {nombre_sql} | {serie} | {fecha}")
+                                continue
+                            cambios[columna] = nuevo
+                            log(f"  ~ {'' if escribir else '[sin escribir] '}{campo} corregido: {viejo} -> {nuevo} | "
+                                f"{nombre_sql} | {serie} | {fecha}")
                     if tiene_forma_societaria(nombre_a3) and not tiene_forma_societaria(nombre_sql):
                         log(f"  ~ {'' if escribir else '[sin escribir] '}Emisor actualizado: {nombre_sql} -> {nombre_a3} | {serie} | {fecha}")
-                        if escribir:
-                            cur.execute(
-                                "UPDATE on_primaria SET sociedad = %s, updated_at = NOW() WHERE ctid = %s::tid",
-                                (nombre_a3, ctid),
-                            )
+                        cambios["sociedad"] = nombre_a3
+                    if cambios and escribir:
+                        if "monto_nominal" in cambios:
+                            cambios["mm_usd"] = None  # lo recalcula on_primaria_view
+                        cur.execute(
+                            f"UPDATE on_primaria SET {', '.join(f'{c} = %s' for c in cambios)}, updated_at = NOW() "
+                            "WHERE ctid = %s::tid",
+                            (*cambios.values(), ctid),
+                        )
     finally:
         conn.close()
 
@@ -659,19 +696,19 @@ def ultima_liquidacion_sql():
 
 
 def claves_existentes_sql(desde: date) -> dict:
-    """Emisiones ya cargadas: clave -> nombre del emisor tal como está en SQL."""
+    """Emisiones ya cargadas: clave -> (nombre del emisor tal como está en SQL, monto)."""
     conn = connect_db_sql()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT fecha_emision_liquidacion, sociedad, serie_clase, moneda
+                SELECT fecha_emision_liquidacion, sociedad, serie_clase, moneda, monto_nominal
                 FROM on_primaria
                 WHERE fecha_emision_liquidacion >= %s
                 """,
                 (desde,),
             )
-            return {_clave_emision(*r): r[1] for r in cur.fetchall()}
+            return {_clave_emision(*r[:4]): (r[1], _to_db_decimal(r[4])) for r in cur.fetchall()}
     finally:
         conn.close()
 
@@ -1663,15 +1700,24 @@ def actualizar_solo_sql(df_a3: pd.DataFrame) -> int:
     recientes = df_a3[
         df_a3["fechaLiquidacion_dt"] >= pd.Timestamp.now().normalize() - pd.Timedelta(days=ON_SQL_DIAS_CONCILIACION)
     ].copy()
+    marca = lambda df, col: df.get(col, pd.Series(False, index=df.index)).map(lambda x: str(x).lower() in {"true", "1", "1.0"}).astype(bool)
+    recientes = recientes[~marca(recientes, "monto_dudoso")].copy()
     try:
         log(f"SQL on_primaria: filas duplicadas archivadas: {archivar_duplicados_sql()}")
         if not recientes.empty:
-            conciliar_emisores_sql(quitar_repetidas_a3(transformar_a_base(recientes)))
+            base = transformar_a_base(recientes)
+            base["Monto confirmado"] = list(marca(recientes, "monto_confirmado"))
+            conciliar_con_a3_sql(quitar_repetidas_a3(base))
     except Exception as e:  # la limpieza no frena la carga de emisiones nuevas
-        log(f"No se pudieron limpiar duplicados o conciliar emisores: {e!r}")
+        log(f"No se pudieron limpiar duplicados o conciliar con A3: {e!r}")
 
     df_nuevo = df_a3[df_a3["fechaLiquidacion_dt"] >= desde].copy()
-    df_nuevo = df_nuevo.sort_values(
+    espera = marca(df_nuevo, "monto_dudoso") & (
+        df_nuevo["fechaLiquidacion_dt"] >= pd.Timestamp.now().normalize() - pd.Timedelta(days=ON_SQL_DIAS_ESPERA_MONTO)
+    )
+    for titulo in df_nuevo.loc[espera, "titulo"]:
+        log(f"  ! En espera del Aviso de Resultado por monto en duda: {titulo}")
+    df_nuevo = df_nuevo[~espera].sort_values(
         by=["fechaLiquidacion_dt", "fechaInicio_dt", "emisor", "titulo"],
         ascending=[True, True, True, True],
         na_position="last",
@@ -1685,9 +1731,19 @@ def actualizar_solo_sql(df_a3: pd.DataFrame) -> int:
 
     existentes = claves_existentes_sql(desde.date())
     claves = [_clave_fila(r) for _, r in df_base.iterrows()]
+    # Mismo título con el emisor escrito de otra forma: misma fecha, clase, moneda y monto, y un nombre contenido en el otro.
+    for i, (clave, (_, r)) in enumerate(zip(claves, df_base.iterrows())):
+        if clave in existentes:
+            continue
+        monto = _to_db_decimal(r["Monto nominal (moneda emisión)"])
+        for otra, (nombre, monto_sql) in existentes.items():
+            if (otra[0], *otra[2:]) == (clave[0], *clave[2:]) and monto_sql == monto and mismo_emisor_con_otro_nombre(nombre, r["Sociedad"]):
+                log(f"  = Ya cargada con otro nombre: {r['Sociedad']} es {nombre} | {clave[2]} | {clave[0]}")
+                claves[i] = otra
+                break
     ya_cargadas = pd.Series([k in existentes for k in claves], index=df_base.index)
     # completar_tna_sql busca por nombre: se usa el que está en SQL, que puede diferir en la forma societaria.
-    df_base["Sociedad"] = [existentes.get(k, n) for k, n in zip(claves, df_base["Sociedad"])]
+    df_base["Sociedad"] = [existentes.get(k, (n,))[0] for k, n in zip(claves, df_base["Sociedad"])]
     log(f"Filas A3 en ventana: {len(df_base)} | ya en SQL: {int(ya_cargadas.sum())} | nuevas: {int((~ya_cargadas).sum())}")
     completar_tna_sql(df_base[ya_cargadas])
     df_base = df_base[~ya_cargadas].reset_index(drop=True)

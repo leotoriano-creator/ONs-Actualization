@@ -23,6 +23,7 @@ import re
 import sys
 import json
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, timedelta
 from urllib.parse import quote
 
@@ -56,6 +57,8 @@ DETALLE_URL = "https://api.marketdata.mae.com.ar/api/mercado/licitacion/{id}"
 LEER_AVISOS_RESULTADO = os.getenv("A3_LEER_AVISOS", "true").strip().lower() not in {"0", "false", "no"}
 # Sólo se buscan avisos de licitaciones liquidadas en los últimos N días (subirlo para un backfill).
 AVISOS_DIAS = int(os.getenv("A3_AVISOS_DIAS", "60"))
+# Liquidaciones recientes cuyo monto se controla siempre contra el Aviso de Resultado.
+MONTOS_DIAS = int(os.getenv("A3_MONTOS_DIAS", "15"))
 AVISOS_CACHE_FILE = OUTPUT_DIR / "avisos_resultado.json"
 
 
@@ -307,6 +310,51 @@ def clase_desde_titulo(titulo: str) -> str:
     return m[-1] if m else ""
 
 
+def bloque_de_la_clase(texto: str, clase: str) -> str:
+    """En un aviso de varias clases, la parte que corresponde a `clase`; si no hay bloques por clase, el texto completo."""
+    texto = re.sub(r"\b(CLASE|SERIE)\s*N\s?[º°O]\.?\s*(?=[A-Z0-9])", r"\1 ", texto, flags=re.I)  # "Clase Nº 8"
+    # Avisos con un bloque numerado por clase ("Obligaciones Negociables Clase XI 1. Monto ... 8. Tasa de Corte"):
+    # se lee sólo el bloque de la clase del título.
+    encabezados = list(re.finditer(r"(?:CLASE|SERIE)\s+([A-Z0-9]+)(?:\s+ADICIONALES)?\s*:?\s+(?:1|a)\s?[.)]\s", texto, re.I))
+    if clase and len({m.group(1).upper() for m in encabezados}) >= 2:
+        # La última aparición: la introducción también puede nombrar la clase antes de un "1." (Patagonia VI).
+        propios = [i for i, m in enumerate(encabezados) if m.group(1).upper() == clase]
+        if propios:
+            i = propios[-1]
+            texto = texto[encabezados[i].start():encabezados[i + 1].start() if i + 1 < len(encabezados) else len(texto)]
+    return texto
+
+
+_ETIQUETA_MONTO = re.compile(
+    r"((?:VALOR\s+NOMINAL|V/N|MONTO)(?:(?!RECIBID|OFERTAD|OFRECID|HASTA|CIRCULACI|\d\s?[.)]\s)[^:;$]){0,120}?"
+    r"(?:A\s+EMITIRSE|A\s+SER\s+EMITID[OA]S?|EMITID[OA]S?|EMISI[ÓO]N|ADJUDICAD[OA]S?))"
+    r"\s*(?:SER[ÁA]\s+DE|ES\s+DE|DE)?\s*:?\s*(?:V/N\s*)?(?:U\.?\s?S\.?\s?\$|US\s?D|D[ÓO]LARES|AR\s?\$|\$)\s*"
+    r"(\d{1,3}(?:[.,]\d{3})+)(?![.,]?\d)", re.I)
+
+
+def monto_desde_aviso(texto: str, titulo: str = ""):
+    """
+    Valor nominal emitido que informa el Aviso de Resultado para la clase del título ("Valor nominal a emitirse:
+    US$5.003.143"). Si el aviso trae varias clases y no puede decidir cuál es, devuelve None.
+    """
+    if not texto:
+        return None
+    clase = clase_desde_titulo(titulo)
+    bloque = bloque_de_la_clase(" ".join(texto.split()), clase)
+    candidatos = []
+    for m in _ETIQUETA_MONTO.finditer(bloque):
+        nombradas = _CLASE_EN_TEXTO.findall(m.group(1)) or _CLASE_EN_TEXTO.findall(bloque[max(0, m.start() - 1500):m.start()])[-1:]
+        candidatos.append(({str(c).upper() for c in nombradas}, int(re.sub(r"\D", "", m.group(2)))))
+    if clase:
+        propios = {v for c, v in candidatos if clase in c}
+        if len(propios) == 1:
+            return propios.pop()
+        if any(c for c, _ in candidatos):  # el aviso sólo informa montos de otras clases (ésta quedó desierta) o hay más de uno
+            return None
+    distintos = {v for _, v in candidatos}
+    return distintos.pop() if len(distintos) == 1 else None
+
+
 def tasa_desde_aviso(texto: str, titulo: str = ""):
     """
     Tasa de interés (en %) que informa un Aviso de Resultado de tasa fija.
@@ -318,16 +366,7 @@ def tasa_desde_aviso(texto: str, titulo: str = ""):
     if not texto:
         return None
     clase = clase_desde_titulo(titulo)
-    texto = re.sub(r"\b(CLASE|SERIE)\s*N\s?[º°O]\.?\s*(?=[A-Z0-9])", r"\1 ", texto, flags=re.I)  # "Clase Nº 8"
-    # Avisos con un bloque numerado por clase ("Obligaciones Negociables Clase XI 1. Monto ... 8. Tasa de Corte"):
-    # se lee sólo el bloque de la clase del título.
-    encabezados = list(re.finditer(r"(?:CLASE|SERIE)\s+([A-Z0-9]+)(?:\s+ADICIONALES)?\s*:?\s+(?:1|a)\s?[.)]\s", texto, re.I))
-    if clase and len({m.group(1).upper() for m in encabezados}) >= 2:
-        # La última aparición: la introducción también puede nombrar la clase antes de un "1." (Patagonia VI).
-        propios = [i for i, m in enumerate(encabezados) if m.group(1).upper() == clase]
-        if propios:
-            i = propios[-1]
-            texto = texto[encabezados[i].start():encabezados[i + 1].start() if i + 1 < len(encabezados) else len(texto)]
+    texto = bloque_de_la_clase(texto, clase)
     candidatos = []
     for m in _ETIQUETA_TASA.finditer(texto):
         etiqueta = " ".join(m.group(1).split())
@@ -464,6 +503,74 @@ def completar_tasas_desde_avisos(data: list[dict]) -> None:
     log(f"Avisos de resultado leídos: {leidas} | con tasa: {encontradas}")
 
 
+def _leer_monto_aviso(item: dict):
+    """(monto del aviso o None, bloque de la clase o "")."""
+    titulo = normalizar_texto(item.get("titulo"))
+    try:
+        session = requests.Session()
+        resp = session.get(DETALLE_URL.format(id=item["id"]), headers=HEADERS, timeout=TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        det = resp.json()
+        det = det[0] if isinstance(det, list) and det else det
+        aviso = elegir_aviso_resultado(det.get("archivos") if isinstance(det, dict) else [])
+        if not aviso:
+            return None, ""
+        texto = " ".join(texto_pdf(descargar_pdf_sharepoint(session, aviso["url"])).split())
+        return monto_desde_aviso(texto, titulo), bloque_de_la_clase(texto, clase_desde_titulo(titulo))
+    except Exception as e:
+        log(f"  Control de montos: no se pudo leer el aviso ({e}) | {titulo}")
+        return None, ""
+
+
+def controlar_montos(data: list[dict], leer=_leer_monto_aviso) -> None:
+    """
+    A3 a veces repite el monto de una clase en otra de la misma colocación (Comafi XXVIII y XXIX, 16/12/2026).
+    Compara el monto de las emisiones recientes, y de toda colocación con montos repetidos, con el Aviso de Resultado:
+      - si no coinciden, vale el del aviso;
+      - si el monto está repetido entre clases y el aviso no lo confirma, la fila sale con monto_dudoso=True.
+    """
+    if not LEER_AVISOS_RESULTADO:
+        return
+    hoy = date.today()
+    validas = []
+    for item in data:
+        liq = parse_fecha_utc_a_fecha(item.get("fechaLiquidacion"))
+        monto = pd.to_numeric(item.get("monto_Adjudicado"), errors="coerce")
+        desierta = "DESIERTA" in normalizar_texto(item.get("valor_Corte")).upper()
+        if item.get("id") is None or pd.isna(liq) or pd.isna(monto) or monto <= 0 or desierta:
+            continue
+        if liq.date() >= hoy - timedelta(days=AVISOS_DIAS):
+            validas.append((item, liq.date(), int(monto)))
+
+    grupos: dict = {}
+    for item, liq, monto in validas:
+        grupos.setdefault((normalizar_texto(item.get("emisor")).upper(), liq, monto), []).append(item["id"])
+    repetidas = {i for ids in grupos.values() if len(ids) > 1 for i in ids}
+    revisar = [v for v in validas if v[0]["id"] in repetidas or v[1] >= hoy - timedelta(days=MONTOS_DIAS)]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        leidos = list(pool.map(lambda v: leer(v[0]), revisar))
+    corregidas = confirmadas = 0
+    for (item, _, monto), (del_aviso, bloque) in zip(revisar, leidos):
+        titulo = normalizar_texto(item.get("titulo"))
+        repetida = item["id"] in repetidas
+        if del_aviso == monto:
+            confirmadas += 1
+            item["monto_confirmado"] = True
+        elif del_aviso is None:
+            if repetida:
+                item["monto_dudoso"] = True
+                log(f"  ! Monto repetido en otra clase y sin confirmar en el aviso: {monto:,} | {titulo}")
+        elif repetida or str(monto) not in re.sub(r"(?<=\d)[.,](?=\d{3})", "", bloque):
+            item["monto_Adjudicado"] = del_aviso
+            item["monto_confirmado"] = True
+            corregidas += 1
+            log(f"  ~ Monto corregido con el Aviso de Resultado: A3 {monto:,} -> {del_aviso:,} | {titulo}")
+        else:
+            log(f"  ! Revisar monto: A3 {monto:,}, aviso {del_aviso:,} | {titulo}")
+    log(f"Control de montos contra el aviso: {len(revisar)} revisadas | {confirmadas} coinciden | {corregidas} corregidas")
+
+
 def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
     df = pd.DataFrame(data_filtrada)
 
@@ -503,6 +610,8 @@ def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
         "existeArchivo",
         "tasa_aviso_resultado",
         "aviso_resultado_url",
+        "monto_dudoso",
+        "monto_confirmado",
     ]
 
     for col in columnas_base:
@@ -581,6 +690,8 @@ def limpiar_dataframe(data_filtrada: list[dict]) -> pd.DataFrame:
         "id",
         "tasa_aviso_resultado",
         "aviso_resultado_url",
+        "monto_dudoso",
+        "monto_confirmado",
     ]
 
     columnas_finales = [c for c in columnas_finales if c in df.columns]
@@ -666,6 +777,7 @@ def main() -> int:
         log(f"Registros filtrados como ON corporativas: {len(data_filtrada):,}")
 
         completar_tasas_desde_avisos(data_filtrada)
+        controlar_montos(data_filtrada)
 
         df = limpiar_dataframe(data_filtrada)
 
